@@ -141,3 +141,37 @@ Reference-profile isolation runs with provider SDK imports, unrelated execution-
 ```
 
 Future provider-specific SDK suites need a separate qualification profile; preserve the SDK-free foundation and independent import-graph checks. Production-scale admission metadata scans and live transport/cancellation remain later collector qualification obligations. A new production provider must still satisfy every hard requirement above.
+
+
+### AWS environment labels for a configured scope
+
+Trusted server composition can pass optional environment labels when it enables AWS grounding. The account label applies to that authorization scope. Network labels require the exact region and VPC or subnet ID observed in a bounded AWS read.
+
+```python
+service.configure(
+    project_id,
+    enabled=True,
+    provider="aws",
+    environment_labels={
+        "account_environment": "production",
+        "networks": [
+            {"region": "us-east-1", "network_id": "subnet-aaaaaaaa", "environment": "staging"}
+        ],
+    },
+)
+```
+
+The service checks configuration authorization and assigns a new scope on enablement. Omit `environment_labels` to classify from live tags alone. Reports compare observable labels with the current Terraform proposal's known, screened `after.tags` and `after.tags_all` values. Account labels, network labels and live tags can disagree, in which case the report records `conflicting`. Missing labels and masked account identifiers supply no classification.
+
+
+### Reusing an AWS observation for a later plan
+
+For a mutating change to match directly, the analysis checks its Terraform address, object generation, and the known prior identity selectors against the screened observation. A fresh create has no live counterpart. A reused address with a different prior ID stays in the unmatched list. Direct AWS reads supply identity evidence. For example, a role looked up by name uses the ARN returned by GetRole, including its current path. When the proposal supplies a role’s `unique_id`, it must match the returned `RoleId` even if the role name and ARN are unchanged. For a Lambda event-source mapping, a supplied ARN is compared with the ARN returned for the selected UUID. A quoted Terraform index such as `policy["*"]` is matched literally.
+
+For newly collected, account-masked observations, the server can retain a keyed equality token for a verified local selector. The token is bound to the grounding scope, resource address, type and selector. Analysis can compare an ARN across restarts without retaining its account number in the snapshot. Changing or disabling the scope invalidates its private comparison key. Existing snapshots without this proof still require a new collection when the masked selector cannot otherwise be verified.
+
+The random comparison key is installation-local data kept in the project database. Treat full database backups as private. Snapshot and topology exports, reports, and public settings omit the key.
+
+An observed graph can still connect verified peers through account masking. The collector records a bounded correlation before screening for same-account IAM trust and supported load-balancer targets. For an ARN-valued RDS replica reference, both reads must establish the local account. The replica ARN must resolve to one observed database of the correct type in an authorized region. Foreign, ambiguous, and unobserved endpoints remain separate.
+
+The report uses one topology observation for scoring, blast radius, ownership and evidence publication. AWS freshness is assessed at the same instant for scoring and impact. For ownership transfers, known `Owner` and `Team` tags from the current proposal are compared with the observed tags. Sensitive and unknown proposed values are omitted.

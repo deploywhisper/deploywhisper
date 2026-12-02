@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from cloud.base import (
+    CallObservation,
     FrozenModel,
     LiveContextSnapshot,
     ResourceRead,
@@ -166,7 +167,7 @@ class AwsPlanCollector:
                 range(len(approved.entries)), key=lambda i: approved.entries[i].region
             )
         )
-        execution = AwsReader(self._session).execute_selected(
+        execution = AwsReader(self._session, clock=self._clock).execute_selected(
             approved,
             indices=indices,
             target=self._target,
@@ -200,10 +201,13 @@ class AwsPlanCollector:
             address = row.identity.address
             entries = results_by_address.get(address, ())
             facts = {}
+            call_observations = []
             missing = []
             causes = list(causes_by_address.get(address, ()))
             for entry, result in entries:
-                for fact in getattr(result, "facts", ()):
+                before_count = fact_count
+                selected = getattr(result, "facts", ())
+                for fact in selected:
                     size = len(fact.model_dump_json().encode())
                     if fact_count >= _MAX_FACTS or fact_bytes + size > _MAX_FACT_BYTES:
                         causes.append("output_bound")
@@ -211,6 +215,16 @@ class AwsPlanCollector:
                     facts[fact.name] = fact
                     fact_count += 1
                     fact_bytes += size
+                retained = fact_count - before_count
+                if retained and result.observed_at is not None:
+                    call_observations.append(
+                        CallObservation(
+                            capability=entry.capability,
+                            observed_at=result.observed_at,
+                            complete=result.status == "recorded"
+                            and retained == len(selected),
+                        )
+                    )
                 if result.status != "recorded":
                     causes.append(result.cause or result.status)
                 if result.missing_permission:
@@ -243,6 +257,7 @@ class AwsPlanCollector:
                     cause=sorted(set(causes))[0] if causes else None,
                     missing_permission=sorted(set(missing))[0] if missing else None,
                     facts=tuple(facts[k] for k in sorted(facts)),
+                    call_observations=tuple(call_observations),
                 )
             )
         snapshot = build_snapshot(

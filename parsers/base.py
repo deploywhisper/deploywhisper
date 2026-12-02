@@ -6,7 +6,7 @@ import hashlib
 import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 
 def _build_change_id(
@@ -46,6 +46,79 @@ class UnifiedChange(BaseModel):
         default_factory=dict,
         description="Optional parser-specific normalized metadata",
     )
+
+    # Parse-time only. Existing public report shapes use Terraform's base address.
+    _deposed_resource_key: str | None = PrivateAttr(default=None)
+
+    _aws_prior_identity: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    _aws_masked_identity: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    def bind_aws_scope_key(self, key: bytes) -> None:
+        """Keep only equality proofs on this parsed change, never the scope key."""
+        from parsers.terraform_identity import masked_selector_proof
+
+        self._aws_masked_identity = {}
+        address = self.aws_topology_resource_id
+        family = self._aws_prior_identity.get("type")
+        if not address or not family:
+            return
+        self._aws_masked_identity = {
+            field: masked_selector_proof(key, address, family, field, digest)
+            for field, digest in self._aws_prior_identity.items()
+            if field != "type"
+        }
+
+    def matches_aws_service(self, service: dict) -> bool:
+        """Physical identity must agree as well as the generation-qualified address."""
+        observed = service.get("aws_identity")
+        masked = service.get("aws_masked_identity", {})
+        return (
+            bool(self._aws_prior_identity)
+            and isinstance(observed, dict)
+            and isinstance(masked, dict)
+            and all(
+                (
+                    observed[key] == value
+                    if key in observed
+                    else key in self._aws_masked_identity
+                    and masked.get(key) == self._aws_masked_identity[key]
+                )
+                for key, value in self._aws_prior_identity.items()
+            )
+        )
+
+    @property
+    def aws_topology_resource_id(self) -> str | None:
+        if self._deposed_resource_key is not None:
+            return self._deposed_resource_key
+        unsupported = self.metadata.get("unsupported_fields")
+        if (
+            self.tool == "terraform"
+            and isinstance(unsupported, list)
+            and "resource_change.deposed" in unsupported
+        ):
+            # Older serialized changes recorded the marker but not its generation.
+            return None
+        return self.resource_id
+
+    def for_aws_topology(self) -> UnifiedChange | None:
+        """Select an exact generation without falling back to the current object."""
+        if normalize_change_action(self.action) == "create":
+            return None
+        key = self.aws_topology_resource_id
+        if key == self.resource_id:
+            return self
+        if key is None:
+            return None
+        return self.model_copy(
+            update={
+                "resource_id": key,
+                "metadata": {
+                    k: v for k, v in self.metadata.items() if k != "resource_aliases"
+                },
+            }
+        )
 
     @field_validator("metadata", mode="before")
     @classmethod

@@ -17,6 +17,7 @@
       },
       "response_fields": [
         "Reservations[].Instances[].InstanceId",
+        "Reservations[].OwnerId",
         "Reservations[].Instances[].State.Name",
         "Reservations[].Instances[].Placement.AvailabilityZone",
         "Reservations[].Instances[].VpcId",
@@ -61,6 +62,7 @@
       },
       "response_fields": [
         "SecurityGroups[].GroupId",
+        "SecurityGroups[].SecurityGroupArn",
         "SecurityGroups[].VpcId",
         "SecurityGroups[].IpPermissions[].UserIdGroupPairs[].GroupId",
         "SecurityGroups[].IpPermissionsEgress[].UserIdGroupPairs[].GroupId",
@@ -132,6 +134,7 @@
       },
       "response_fields": [
         "NetworkInterfaces[].NetworkInterfaceId",
+        "NetworkInterfaces[].OwnerId",
         "NetworkInterfaces[].Attachment.InstanceId",
         "NetworkInterfaces[].Groups[].GroupId",
         "NetworkInterfaces[].SubnetId",
@@ -230,6 +233,7 @@
       },
       "response_fields": [
         "Subnets[].SubnetId",
+        "Subnets[].SubnetArn",
         "Subnets[].VpcId",
         "Subnets[].AvailabilityZone",
         "Subnets[].AvailableIpAddressCount"
@@ -251,6 +255,7 @@
       },
       "response_fields": [
         "Vpcs[].VpcId",
+        "Vpcs[].OwnerId",
         "Vpcs[].CidrBlock",
         "Vpcs[].State"
       ],
@@ -271,6 +276,7 @@
       },
       "response_fields": [
         "RouteTables[].RouteTableId",
+        "RouteTables[].OwnerId",
         "RouteTables[].VpcId",
         "RouteTables[].Associations[].SubnetId",
         "RouteTables[].Routes[].GatewayId",
@@ -293,6 +299,7 @@
       },
       "response_fields": [
         "Volumes[].VolumeId",
+        "Volumes[].VolumeArn",
         "Volumes[].AvailabilityZone",
         "Volumes[].Encrypted",
         "Volumes[].SnapshotId",
@@ -368,6 +375,8 @@
       },
       "response_fields": [
         "LoadBalancers[].LoadBalancerArn",
+        "LoadBalancers[].DNSName",
+        "LoadBalancers[].CanonicalHostedZoneId",
         "LoadBalancers[].State.Code",
         "LoadBalancers[].AvailabilityZones[].ZoneName",
         "LoadBalancers[].SecurityGroups",
@@ -487,6 +496,7 @@
       },
       "response_fields": [
         "AutoScalingGroups[].AutoScalingGroupName",
+        "AutoScalingGroups[].AutoScalingGroupARN",
         "AutoScalingGroups[].DesiredCapacity",
         "AutoScalingGroups[].Instances[].InstanceId",
         "AutoScalingGroups[].Instances[].AvailabilityZone",
@@ -508,6 +518,8 @@
       },
       "response_fields": [
         "DBInstances[].DBInstanceIdentifier",
+        "DBInstances[].DBInstanceArn",
+        "DBInstances[].DbiResourceId",
         "DBInstances[].DBInstanceStatus",
         "DBInstances[].DeletionProtection",
         "DBInstances[].BackupRetentionPeriod",
@@ -552,6 +564,7 @@
       },
       "response_fields": [
         "DBClusters[].DBClusterIdentifier",
+        "DBClusters[].DBClusterArn",
         "DBClusters[].Status",
         "DBClusters[].DeletionProtection",
         "DBClusters[].BackupRetentionPeriod",
@@ -630,6 +643,7 @@
       },
       "response_fields": [
         "Role.RoleName",
+        "Role.RoleId",
         "Role.Arn",
         "Role.AssumeRolePolicyDocument",
         "Role.Tags[].Key",
@@ -799,6 +813,7 @@
       },
       "response_fields": [
         "EventSourceMappings[].UUID",
+        "EventSourceMappings[].EventSourceMappingArn",
         "EventSourceMappings[].FunctionArn",
         "EventSourceMappings[].EventSourceArn",
         "EventSourceMappings[].State"

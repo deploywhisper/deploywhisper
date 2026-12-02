@@ -320,6 +320,97 @@ def project_response(entry, response, *, scope, sensitive_values=()) -> Projecti
 
     for path in _CATALOG["operations"][entry.capability]["response_fields"]:
         field(clean, path.split("."), entry.capability)
+    if entry.capability == "record":
+        zone = entry.call().parameters["HostedZoneId"]
+        if redact_text(zone, sensitive_values=known) == zone:
+            scalar("record.query.HostedZoneId", zone)
+    # Preserve the exact ARN-to-plan-address match while the account is still
+    # known. The address is useful only if the peer later has a verified read.
+    peer_fields = {
+        "lb_groups": (
+            {"aws_lb_target_group"},
+            r"lb_groups\.TargetGroups\.\d+\.TargetGroupArn",
+        ),
+        "target_group": (
+            {"aws_lb"},
+            r"target_group\.TargetGroups\.\d+\.LoadBalancerArns\.\d+",
+        ),
+        "target_health": (
+            {"aws_lambda_function", "aws_lb"},
+            r"target_health\.TargetHealthDescriptions\.\d+\.Target\.Id",
+        ),
+    }
+    if scope and entry.capability in peer_fields:
+        kinds, pattern = peer_fields[entry.capability]
+        peers: dict[str, set[str]] = {}
+        for resource in scope[2]:
+            identity = resource.identity
+            if (
+                identity.resource_type in kinds
+                and identity.region == entry.region
+                and identity.arn
+            ):
+                peers.setdefault(identity.arn, set()).add(identity.address)
+        for fact in tuple(facts):
+            if re.fullmatch(pattern, fact.name) and isinstance(fact.value, str):
+                matches = peers.get(fact.value, ())
+                if len(matches) == 1:
+                    address = next(iter(matches))
+                    if redact_text(address, sensitive_values=known) == address:
+                        scalar("peer." + fact.name, address)
+    if scope and entry.capability in {"db", "db_cluster"}:
+        # A replica can be in another authorized region. Mark both the returned
+        # resource ARN and its referenced peers before account masking so graph
+        # construction can join independent AWS reads without using plan hints.
+        if entry.capability == "db_cluster":
+            paths = r"db_cluster\.DBClusters\.\d+\.(DBClusterArn|ReadReplicaIdentifiers\.\d+)"
+            resource_type = "cluster"
+            own_arn = "DBClusterArn"
+            own_name = "DBClusterIdentifier"
+        else:
+            paths = r"db\.DBInstances\.\d+\.(DBInstanceArn|ReadReplicaDBInstanceIdentifiers\.\d+|ReadReplicaSourceDBInstanceIdentifier)"
+            resource_type = "db"
+            own_arn = "DBInstanceArn"
+            own_name = "DBInstanceIdentifier"
+        values = {fact.name: fact.value for fact in facts}
+        for fact in tuple(facts):
+            if not isinstance(fact.value, str) or not re.fullmatch(paths, fact.name):
+                continue
+            arn = fact.value.split(":", 5)
+            container, _, leaf_name = fact.name.rpartition(".")
+            if len(arn) != 6:
+                continue
+            if leaf_name == own_arn and (
+                arn[3] != entry.region
+                or arn[5] != f"{resource_type}:{values.get(container + '.' + own_name)}"
+            ):
+                continue
+            if (
+                arn[:3] == ["arn", "aws", "rds"]
+                and arn[3] in scope[1].regions
+                and arn[4] == scope[1].account_id
+                and arn[5].startswith(resource_type + ":")
+            ):
+                scalar("local." + fact.name, True)
+    if scope and entry.capability == "role":
+        # Both GetRole identities and trust principals can prove membership of
+        # this account independently. A boolean keeps raw account IDs out of
+        # the correlation evidence, including for plans containing only names.
+        local_role_prefix = f"arn:aws:iam::{scope[1].account_id}:role/"
+        for fact in tuple(facts):
+            if (
+                (
+                    fact.name == "role.Role.Arn"
+                    or re.fullmatch(
+                        r"role\.Role\.AssumeRolePolicyDocument\.Statement(?:\.\d+)?\.Principal\.AWS(?:\.\d+)?",
+                        fact.name,
+                    )
+                )
+                and isinstance(fact.value, str)
+                and fact.value.startswith(local_role_prefix)
+            ):
+                scalar("local." + fact.name, True)
+
     # Depth-one endpoint metadata is not a seed for another request.
     if entry.hop == 1 or entry.capability == "target_health":
         endpoint_paths = {

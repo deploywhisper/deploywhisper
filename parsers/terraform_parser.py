@@ -16,6 +16,8 @@ from parsers.base import (
     normalize_change_action,
 )
 
+from parsers.terraform_identity import deposed_resource_address, prior_aws_identity
+
 SUPPORTED_PLAN_FIELDS = {
     "format_version",
     "resource_changes",
@@ -411,21 +413,31 @@ def _parse_terraform_plan_json(name: str, raw_content: bytes) -> list[UnifiedCha
             actions=actions,
             include_plan_unsupported_fields=index == plan_metadata_index,
         )
-        changes.append(
-            UnifiedChange(
-                change_id=build_change_id(name, "terraform", address, action, index),
-                source_file=name,
-                tool="terraform",
-                resource_id=address,
-                action=action,
-                summary=_terraform_summary(
-                    address,
-                    action,
-                    resource_type=metadata["resource_type"],
-                ),
-                metadata=metadata,
-            )
+        parsed_change = UnifiedChange(
+            change_id=build_change_id(name, "terraform", address, action, index),
+            source_file=name,
+            tool="terraform",
+            resource_id=address,
+            action=action,
+            summary=_terraform_summary(
+                address,
+                action,
+                resource_type=metadata["resource_type"],
+            ),
+            metadata=metadata,
         )
+        parsed_change._aws_prior_identity = prior_aws_identity(
+            resource.get("type"), change.get("before"), change.get("before_sensitive")
+        )
+        if "deposed" in resource:
+            generation = resource["deposed"]
+            if generation is None:
+                parsed_change._deposed_resource_key = address
+            elif isinstance(generation, str) and generation:
+                parsed_change._deposed_resource_key = deposed_resource_address(
+                    address, generation
+                )
+        changes.append(parsed_change)
     return changes
 
 

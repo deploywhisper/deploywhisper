@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 import json
 import re
 from typing import Literal, Mapping
@@ -14,6 +13,7 @@ from cloud.aws.allowlist import _CATALOG
 from cloud.aws.client import Call, _bucket_name
 from cloud.aws.session import validate_config
 from cloud.redaction import _numeric_value, _raw_name, _raw_scalar, _screen_numeric_text
+from parsers.terraform_identity import AWS_NAME_SELECTORS, deposed_resource_address
 from services.content_security import (
     redact_text,
     redact_value,
@@ -274,19 +274,7 @@ def _resource(address, family, values, source, *, pure_create, target, sensitive
         if len(target.regions) == 1 or family in _GLOBAL_FAMILIES
         else None,
     )
-    aliases = {
-        "aws_autoscaling_group": ("name", "id"),
-        "aws_db_instance": ("identifier", "id"),
-        "aws_rds_cluster": ("cluster_identifier", "id"),
-        "aws_s3_bucket": ("bucket", "id", "name"),
-        "aws_iam_role": ("name", "id"),
-        "aws_iam_instance_profile": ("name", "id"),
-        "aws_eks_cluster": ("name", "id"),
-        "aws_dynamodb_table": ("name", "id"),
-        "aws_sqs_queue": ("name", "queue_name"),
-        "aws_route53_record": ("name",),
-    }
-    name = _scalar(values, *aliases[family]) if family in aliases else None
+    name = _scalar(values, *AWS_NAME_SELECTORS.get(family, ()))
     if family == "aws_s3_bucket" and arn and arn != "arn:aws:s3:::" + (name or ""):
         raise ReflectionError("recorded_identity_mismatch")
     if family == "aws_sqs_queue":
@@ -447,9 +435,7 @@ def prepare_reflection(
             if deposed is not None:
                 # Snapshot v1 requires a unique address, while Terraform keys a
                 # deposed object by both address and an opaque generation key.
-                digest = sha256(json.dumps([address, deposed]).encode()).hexdigest()
-                suffix = f"#deposed:{digest}"
-                observation = address[: 2048 - len(suffix)] + suffix
+                observation = deposed_resource_address(address, deposed)
             else:
                 previous = _text(previous) if previous is not None else address
                 # A move's before values describe the object at its new type and

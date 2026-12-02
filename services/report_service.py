@@ -4659,10 +4659,15 @@ def persist_analysis_report(
         if item.source_type == "live_state"
         or item.source_ref.startswith("live_state://")
     ]
+    grounded_topology = blast_radius is not None and (
+        blast_radius.context_source.get("type") == "aws"
+        or any(node.liveness or node.environment for node in blast_radius.affected)
+    )
     preserve_evidence_ids = preserve_finding_ids = frozenset()
-    if live_items:
+    if live_items or grounded_topology:
         from services.cloud_context_service import CloudContextError, _EvidenceAdmission
 
+    if live_items:
         if not isinstance(_live_evidence_admission, _EvidenceAdmission):
             raise CloudContextError("invalid_evidence_publication")
         preserve_evidence_ids, preserve_finding_ids = (
@@ -4909,6 +4914,18 @@ def persist_analysis_report(
 
     def operation():
         with authorized_session(SessionLocal) as session:
+            if grounded_topology:
+                if (
+                    blast_radius.context_source.get("type") != "aws"
+                    or not live_items
+                    or not isinstance(_live_evidence_admission, _EvidenceAdmission)
+                    or not _live_evidence_admission.matches_topology(
+                        resolved_project.id,
+                        resolved_workspace_id,
+                        blast_radius.context_source.get("ref"),
+                    )
+                ):
+                    raise CloudContextError("invalid_topology_publication")
             if live_items and _live_evidence_admission.session is not session:
                 raise CloudContextError("invalid_evidence_publication")
             trusted_scope = guard_project(

@@ -46,6 +46,7 @@ class OwnershipContext:
     escalation_hints: tuple[str, ...]
     unmapped_subjects: tuple[str, ...]
     context_todos: tuple[str, ...]
+    live_tag_conflicts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -449,17 +450,10 @@ def _service_owners(service: dict[str, Any]) -> list[str]:
     ]
 
 
-def _topology_source_ref(topology: dict[str, Any] | None) -> str | None:
-    if not isinstance(topology, dict):
-        return None
-    metadata = topology.get("metadata")
-    if not isinstance(metadata, dict):
-        return None
-    import_metadata = metadata.get("import")
-    if not isinstance(import_metadata, dict):
-        return None
-    source_ref = str(import_metadata.get("source_ref") or "").strip()
-    return source_ref or None
+def _topology_import(topology: dict[str, Any] | None) -> dict[str, Any]:
+    metadata = topology.get("metadata") if isinstance(topology, dict) else None
+    details = metadata.get("import") if isinstance(metadata, dict) else None
+    return details if isinstance(details, dict) else {}
 
 
 def _resource_aliases(change: UnifiedChange) -> list[str]:
@@ -613,6 +607,7 @@ def _service_signal(
     service: dict[str, Any],
     resource_id: str,
     source_ref: str | None,
+    source: str = "topology",
 ) -> OwnerSignal | None:
     owners = _service_owners(service)
     if not owners:
@@ -625,12 +620,54 @@ def _service_signal(
         scope="service",
         subject=subject,
         owners=owners,
-        source="topology",
+        source=source,
         source_ref=source_ref,
         resource_id=resource_id,
         service_id=_service_id(service),
         escalation_hint=hint,
     )
+
+
+def _aws_tag_signals(
+    service: dict[str, Any],
+    resource_id: str,
+    source_ref: str | None,
+    file_name: str,
+    file_owners: tuple[str, ...],
+    topology_signal: OwnerSignal | None,
+    proposed_owners: list[str],
+) -> tuple[list[OwnerSignal], list[str]]:
+    signals = []
+    authoritative = {"CODEOWNERS": list(file_owners)}
+    if topology_signal:
+        authoritative["topology"] = topology_signal.owners
+    for owners, source, ref in (
+        (proposed_owners, "declared_tags", file_name),
+        (service.get("live_owners"), "aws_live_tags", source_ref),
+    ):
+        signal = _service_signal(
+            service={**service, "owner": None, "owners": owners},
+            resource_id=resource_id,
+            source_ref=ref,
+            source=source,
+        )
+        if signal is None:
+            continue
+        signals.append(signal)
+        if source == "declared_tags":
+            signal.escalation_hint = f"The proposal in {file_name} declares {', '.join(signal.owners)} for {resource_id}."
+            authoritative["declared tags"] = signal.owners
+            continue
+        candidates = ", ".join(signal.owners)
+        signal.escalation_hint = f"AWS tags for {resource_id} suggest {candidates}."
+        conflicts = [
+            f"Ownership conflict for {resource_id} in {file_name}: "
+            f"{origin} lists {', '.join(owners)} and AWS tags suggest {candidates}."
+            for origin, owners in authoritative.items()
+            if owners and set(owners) != set(signal.owners)
+        ]
+        return signals, conflicts
+    return signals, []
 
 
 def _dedupe_signals(signals: list[OwnerSignal]) -> list[OwnerSignal]:
@@ -658,6 +695,8 @@ def build_ownership_context(
     *,
     topology: dict[str, Any] | None = None,
     codeowners_sources: tuple[CodeownersSource, ...] = (),
+    raw_files: dict[str, bytes | None] | None = None,
+    sensitive_values: tuple[str, ...] = (),
 ) -> OwnershipContext:
     """Build deterministic ownership hints for analyzed files and resources."""
     rules = _load_codeowners_rules(codeowners_sources)
@@ -666,7 +705,8 @@ def build_ownership_context(
     )
     signals: list[OwnerSignal] = []
     unmapped_subjects: list[str] = []
-    file_owned_subjects: set[str] = set()
+    file_owned_subjects: dict[str, tuple[str, ...]] = {}
+    ownership_conflicts: list[str] = []
     file_unmapped_candidates: set[str] = set()
     untrusted_file_unmapped_candidates: set[str] = set()
     unknown_file_candidates: set[str] = set()
@@ -698,33 +738,58 @@ def build_ownership_context(
             file_unmapped_candidates.add(subject)
             continue
         signals.append(_file_signal(subject, match))
-        file_owned_subjects.add(subject)
+        file_owned_subjects[subject] = match.owners
 
     services_by_resource = _services_by_resource(topology)
-    topology_source_ref = _topology_source_ref(topology)
+    details = _topology_import(topology)
+    topology_source_ref = str(details.get("source_ref") or "").strip() or None
     parsed_files = [
         file_result
         for file_result in analyzed_files
         if file_result.status == "parsed" and file_result.changes
     ]
+    proposed_owners = {}
+    if details.get("source_type") == "aws" and raw_files:
+        from analysis.grounded_environment import planned_tag_labels
+
+        proposed_owners = planned_tag_labels(
+            (change for parsed in parsed_files for change in parsed.changes),
+            raw_files,
+            sensitive_values,
+            {"owner", "team"},
+        )
     for file_result in parsed_files:
         for change in file_result.changes:
             if is_non_mutating_action(change.action):
                 continue
             files_with_mutating_changes.add(_normalized_subject(file_result.file_name))
-            matched_services = _matched_services_for_change(
-                change, services_by_resource
+            lookup = (
+                change.for_aws_topology()
+                if details.get("source_type") == "aws"
+                else change
             )
+            matched_services = (
+                _matched_services_for_change(lookup, services_by_resource)
+                if lookup is not None
+                else []
+            )
+            if details.get("source_type") == "aws" and lookup is not None:
+                matched_services = [
+                    (resource_id, service)
+                    for resource_id, service in matched_services
+                    if lookup.matches_aws_service(service)
+                ]
             if not matched_services:
                 if (
-                    not _has_service_candidates_for_change(change, services_by_resource)
-                    and _normalized_subject(file_result.file_name)
-                    in file_owned_subjects
-                ):
+                    lookup is None
+                    or not _has_service_candidates_for_change(
+                        lookup, services_by_resource
+                    )
+                ) and _normalized_subject(file_result.file_name) in file_owned_subjects:
                     continue
                 unmapped_subjects.append(
                     _change_ownership_subject(
-                        change,
+                        lookup if lookup is not None else change,
                         fallback_file_name=file_result.file_name,
                     )
                 )
@@ -738,7 +803,21 @@ def build_ownership_context(
                     resource_id=resource_id,
                     source_ref=topology_source_ref,
                 )
-                if signal is None:
+                service_signals = [signal] if signal else []
+                if details.get("source_type") == "aws":
+                    file_name = _normalized_subject(file_result.file_name)
+                    tag_signals, conflicts = _aws_tag_signals(
+                        service,
+                        resource_id,
+                        topology_source_ref,
+                        file_name,
+                        file_owned_subjects.get(file_name, ()),
+                        signal,
+                        proposed_owners.get(change.change_id, []),
+                    )
+                    service_signals.extend(tag_signals)
+                    ownership_conflicts.extend(conflicts)
+                if not service_signals:
                     subject = _service_label(service) or _change_ownership_subject(
                         change,
                         fallback_file_name=file_result.file_name,
@@ -748,7 +827,7 @@ def build_ownership_context(
                         _normalized_subject(file_result.file_name)
                     )
                     continue
-                signals.append(signal)
+                signals.extend(service_signals)
                 files_with_service_ownership.add(
                     _normalized_subject(file_result.file_name)
                 )
@@ -800,7 +879,9 @@ def build_ownership_context(
 
     unique_signals = _dedupe_signals(signals)
     escalation_hints = tuple(
-        _clean_texts([signal.escalation_hint for signal in unique_signals])
+        _clean_texts(
+            [signal.escalation_hint for signal in unique_signals] + ownership_conflicts
+        )
     )
     unique_unmapped = tuple(_clean_texts(unmapped_subjects))
     todos = (OWNERSHIP_CONTEXT_TODO,) if unique_unmapped else ()
@@ -809,4 +890,5 @@ def build_ownership_context(
         escalation_hints=escalation_hints,
         unmapped_subjects=unique_unmapped,
         context_todos=todos,
+        live_tag_conflicts=tuple(_clean_texts(ownership_conflicts)),
     )

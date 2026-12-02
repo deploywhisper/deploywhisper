@@ -201,6 +201,39 @@ def put_snapshot(
         raise CloudSnapshotIntegrityError() from None
 
 
+def snapshot_available_in_scope(
+    session, *, project_id, digest, provider, scope_id
+) -> bool:
+    """Check eligibility of an already-verified import without loading its payload."""
+    _require_transaction(session)
+    source_ref_prefix(project_id, digest)
+    try:
+        if not snapshot_schema_available(session):
+            return False
+        record = session.execute(
+            select(
+                CloudContextSnapshot.read_window_end, CloudContextSnapshot.expires_at
+            ).where(
+                CloudContextSnapshot.project_id == project_id,
+                CloudContextSnapshot.digest == digest,
+                CloudContextSnapshot.provider == provider,
+                CloudContextSnapshot.scope_id == scope_id,
+                CloudContextSnapshot.purged_at.is_(None),
+                CloudContextSnapshot.payload_json.is_not(None),
+            )
+        ).one_or_none()
+        if record is None:
+            return False
+        expires_at = _aware(record.expires_at)
+        if expires_at != _aware(record.read_window_end) + _RETENTION:
+            raise CloudSnapshotIntegrityError()
+        return expires_at > _wall_now() or _retained(session, project_id, digest)
+    except (SQLAlchemyError, CloudSnapshotSchemaStorageError):
+        raise CloudSnapshotStorageError() from None
+    except (ValueError, TypeError):
+        raise CloudSnapshotIntegrityError() from None
+
+
 def get_snapshot(session, *, project_id, digest, now: datetime | None = None):
     _require_transaction(session)
     clock = _wall_now(now)

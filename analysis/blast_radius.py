@@ -6,9 +6,32 @@ from collections import deque
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    StrictInt,
+    ValidationError,
+    model_validator,
+)
+
+from evidence.models import ContextSourceFreshness
 
 from parsers.base import UnifiedChange, is_non_mutating_action
+
+
+class LivenessFact(BaseModel):
+    name: str = Field(min_length=1)
+    value: StrictInt | str | list[str] | None
+    source: str = Field(min_length=1)
+    observed_at: AwareDatetime
+    freshness_status: ContextSourceFreshness
+
+
+class GroundedEnvironment(BaseModel):
+    declared: list[str]
+    live: list[str]
+    state: ContextSourceFreshness
 
 
 class ImpactNode(BaseModel):
@@ -22,6 +45,13 @@ class ImpactNode(BaseModel):
     owners: list[str] = Field(
         default_factory=list,
         description="Owner labels declared for this topology service",
+    )
+
+    liveness: list[LivenessFact] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    environment: GroundedEnvironment | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
     @model_validator(mode="before")
@@ -166,6 +196,26 @@ def _parse_topology_updated_at(updated_at_raw: str) -> datetime | None:
     return updated_at
 
 
+def aws_topology_freshness(
+    updated_at: str | None, import_metadata: dict, *, now: datetime
+) -> ContextSourceFreshness:
+    from services.cloud_context_service import liveness_freshness
+
+    if not updated_at:
+        return "missing"
+    try:
+        observed_at = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return "unknown"
+    if observed_at.tzinfo is None:
+        return "unknown"
+    complete = not (
+        import_metadata.get("partially_parsed_resources")
+        or import_metadata.get("skipped_resources")
+    )
+    return liveness_freshness(observed_at, now, complete=complete)
+
+
 def _freshness_payload(
     topology: dict | None, *, now: datetime | None = None
 ) -> dict[str, int | str | None]:
@@ -222,13 +272,25 @@ def _base_context_limitations(
         if not context_source["type"] or not context_source["ref"]:
             limitations.append("missing_topology_source")
         updated_at_raw = _topology_updated_at(topology)
-        if not updated_at_raw:
+        comparison_now = now or datetime.now(UTC)
+        if comparison_now.tzinfo is None:
+            comparison_now = comparison_now.replace(tzinfo=UTC)
+        if context_source["type"] == "aws":
+            freshness = aws_topology_freshness(
+                updated_at_raw, import_metadata, now=comparison_now
+            )
+            limitation = {
+                "missing": "missing_topology_freshness",
+                "unknown": "invalid_topology_freshness",
+                "stale": "stale_topology",
+                "incomplete": "incomplete_topology",
+            }.get(freshness)
+            if limitation:
+                limitations.append(limitation)
+        elif not updated_at_raw:
             limitations.append("missing_topology_freshness")
         else:
             updated_at = _parse_topology_updated_at(updated_at_raw)
-            comparison_now = now or datetime.now(UTC)
-            if comparison_now.tzinfo is None:
-                comparison_now = comparison_now.replace(tzinfo=UTC)
             if updated_at is None or updated_at > comparison_now:
                 limitations.append("invalid_topology_freshness")
     import_warnings = _topology_import_metadata(topology).get("warnings", [])
@@ -244,13 +306,18 @@ def _base_context_limitations(
     return unique
 
 
-def _context_state(limitations: list[str]) -> str:
+def _context_state(limitations: list[str], source_type: str | None = None) -> str:
     if "conflicting_topology" in limitations:
         return "conflicting"
     if "missing_topology" in limitations:
         return "missing"
     if "stale_topology" in limitations:
         return "stale"
+    if source_type == "aws":
+        if "invalid_topology_freshness" in limitations:
+            return "unknown"
+        if "missing_topology_freshness" in limitations:
+            return "missing"
     if (
         "incomplete_topology" in limitations
         or "missing_resource_mapping" in limitations
@@ -342,12 +409,56 @@ def _matched_service_ids_for_change(
     return []
 
 
+def _grounded_fields(service: dict, now: datetime) -> dict:
+    from services.cloud_context_service import liveness_freshness
+
+    facts = []
+    raw_facts = service.get("liveness")
+    for raw in raw_facts if isinstance(raw_facts, list) else []:
+        try:
+            fact = LivenessFact.model_validate(raw)
+        except ValidationError:
+            continue
+        if fact.value is not None and fact.freshness_status in {
+            "current",
+            "incomplete",
+            "unknown",
+            "stale",
+        }:
+            # Imported topologies retain source completeness separately from age.
+            # Older imports carry only their original freshness status.
+            complete = (
+                raw.get("observation_complete") if isinstance(raw, dict) else None
+            )
+            if type(complete) is not bool:
+                complete = {"current": True, "incomplete": False}.get(
+                    fact.freshness_status
+                )
+            if complete is not None or fact.freshness_status != "stale":
+                fact.freshness_status = liveness_freshness(
+                    fact.observed_at, now, complete=complete
+                )
+        facts.append(fact)
+    raw_environment = service.get("environment")
+    try:
+        environment = (
+            GroundedEnvironment.model_validate(raw_environment)
+            if raw_environment is not None
+            else None
+        )
+    except ValidationError:
+        environment = None
+    return {"liveness": facts, "environment": environment}
+
+
 def compute_blast_radius(
     changes: list[UnifiedChange],
     topology: dict | None,
     warning: str | None = None,
     *,
     now: datetime | None = None,
+    raw_files: dict[str, bytes | None] | None = None,
+    sensitive_values: tuple[str, ...] = (),
 ) -> BlastRadiusResult:
     base_limitations = _base_context_limitations(topology, warning, now=now)
     context_source = _context_source(topology)
@@ -363,7 +474,7 @@ def compute_blast_radius(
             warning=warning,
             context_source=context_source,
             freshness=freshness,
-            context_state=_context_state(base_limitations),
+            context_state=_context_state(base_limitations, context_source["type"]),
             context_limitations=base_limitations,
         )
 
@@ -375,7 +486,7 @@ def compute_blast_radius(
             warning=warning or "Blast radius may be incomplete.",
             context_source=context_source,
             freshness=freshness,
-            context_state=_context_state(base_limitations),
+            context_state=_context_state(base_limitations, context_source["type"]),
             context_limitations=base_limitations,
         )
 
@@ -385,7 +496,8 @@ def compute_blast_radius(
         for service in services_raw
         if isinstance(service, dict) and _service_id(service)
     ]
-    if not services:
+    grounded = context_source["type"] == "aws"
+    if not services and not grounded:
         return BlastRadiusResult(
             affected=[],
             direct_count=0,
@@ -416,23 +528,59 @@ def compute_blast_radius(
     seen: set[str] = set()
     unmatched_resources: list[str] = []
 
+    from analysis.grounded_environment import (
+        classify_grounded_environment,
+        planned_environment_labels,
+    )
+
+    planned = (
+        planned_environment_labels(mutating_changes, raw_files, sensitive_values)
+        if grounded and raw_files is not None
+        else {}
+    )
+    declared_by_node: dict[str, set[str]] = {}
     for change in mutating_changes:
-        matched_service_ids = _matched_service_ids_for_change(
-            change, resource_to_service_ids
+        lookup = change.for_aws_topology() if grounded else change
+        matched_service_ids = (
+            _matched_service_ids_for_change(lookup, resource_to_service_ids)
+            if lookup is not None
+            else []
         )
+        if grounded and lookup is not None:
+            matched_service_ids = [
+                service_id
+                for service_id in matched_service_ids
+                if lookup.matches_aws_service(service_by_id[service_id])
+            ]
         if not matched_service_ids:
-            unmatched_resources.append(change.resource_id)
+            unmatched_resources.append(
+                lookup.resource_id if lookup is not None else change.resource_id
+            )
         for service_id in matched_service_ids:
+            if change.change_id in planned:
+                declared_by_node.setdefault(service_id, set()).update(
+                    planned[change.change_id]
+                )
             if service_id not in seen:
                 seen.add(service_id)
                 queue.append((service_id, 0))
 
+    comparison_now = now or datetime.now(UTC)
+    if comparison_now.tzinfo is None:
+        comparison_now = comparison_now.replace(tzinfo=UTC)
     affected: list[ImpactNode] = []
     while queue:
         service_id, depth = queue.popleft()
         service = service_by_id.get(service_id)
         if service is None:
             continue
+        fields = _grounded_fields(service, comparison_now) if grounded else {}
+        if raw_files is not None and fields.get("environment") is not None:
+            # Re-imported snapshots can support later proposals against the
+            # same address. Only the proposal being analyzed declares intent.
+            fields["environment"] = classify_grounded_environment(
+                declared_by_node.get(service_id, ()), fields["environment"].live
+            )
         affected.append(
             ImpactNode(
                 service_id=service_id,
@@ -440,6 +588,7 @@ def compute_blast_radius(
                 depth=depth,
                 dependencies=upstream_by_service_id.get(service_id, []),
                 owners=_service_owners(service),
+                **fields,
             )
         )
         for downstream_id in _service_downstream_ids(service):
@@ -472,6 +621,6 @@ def compute_blast_radius(
         unmatched_resources=sorted(set(unmatched_resources)),
         context_source=context_source,
         freshness=freshness,
-        context_state=_context_state(limitations),
+        context_state=_context_state(limitations, context_source["type"]),
         context_limitations=limitations,
     )

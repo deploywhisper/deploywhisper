@@ -1413,9 +1413,6 @@ class BenchmarkRunnerServiceTests(unittest.TestCase):
 
         with (
             patch(
-                "services.analysis_service.load_topology", side_effect=fail_ambient_call
-            ),
-            patch(
                 "services.analysis_service.get_topology_status",
                 side_effect=fail_ambient_call,
             ),
