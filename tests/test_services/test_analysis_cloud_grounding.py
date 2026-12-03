@@ -113,7 +113,10 @@ class CloudBudgetFixture(unittest.TestCase):
             unit_of_work=TestAuthority(), plan_collector_factory=lambda *args: collector
         )
         self.cloud.configure(self.project.id, enabled=True, provider="aws")
-        self.raw_plan = json.dumps(plan()).encode()
+        # Distinct from the synthetic AWS account so account masking preserves
+        # this physical instance identifier for exact matching in report tests.
+        self.recorded_fixture_plan = plan(values={"id": "i-abcdef12345678901"})
+        self.raw_plan = json.dumps(self.recorded_fixture_plan).encode()
         self.files = [("plan.json", self.raw_plan)]
         self.artifact = Path(self.temp.name) / "plan.json"
         self.artifact.write_bytes(self.raw_plan)
@@ -146,7 +149,9 @@ class CloudBudgetFixture(unittest.TestCase):
         event = threading.Event()
         if cancelled:
             event.set()
-        return self.cloud.collect_plan(self.project.id, plan(), cancel=event)
+        return self.cloud.collect_plan(
+            self.project.id, self.recorded_fixture_plan, cancel=event
+        )
 
     def deterministic_build(self, *args, **kwargs):
         kwargs.update(

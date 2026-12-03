@@ -22,6 +22,7 @@ import math
 import json
 from typing import Annotated, Any, Literal
 
+from analysis.blast_radius import ImpactNode
 from analysis.divergence import DivergenceAssessment
 from config import settings
 from cloud.collection import CollectionBudget
@@ -1649,28 +1650,8 @@ class AssessmentData(BaseModel):
     )
 
 
-class ImpactNodeData(BaseModel):
-    service_id: str = Field(..., description="Stable service identifier")
-    label: str = Field(..., description="Human-readable service label")
-    depth: int = Field(..., description="0 for direct impact, 1+ for transitive impact")
-    dependencies: list[str] = Field(
-        default_factory=list,
-        description="Upstream service ids this service depends on in topology context",
-    )
-    owners: list[str] = Field(
-        default_factory=list,
-        description="Owner labels declared for this topology service",
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_legacy_lists(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        normalized = dict(data)
-        normalized["dependencies"] = _text_list(normalized.get("dependencies"))
-        normalized["owners"] = _text_list(normalized.get("owners"))
-        return normalized
+class ImpactNodeData(ImpactNode):
+    """Public representation of an affected service in analysis and report responses."""
 
 
 class BlastRadiusData(BaseModel):

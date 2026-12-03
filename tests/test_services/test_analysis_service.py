@@ -19,6 +19,7 @@ from evidence.extractor import extract_batch_evidence
 from evidence.models import ContextSourceMetadata, EvidenceItem
 from llm.narrator import NarrativeResult
 from parsers.base import ParseBatchResult, ParseIssue, ParsedFileResult, UnifiedChange
+from services.topology_service import TopologyStatus
 from services.analysis_service import (
     AnalysisArtifacts,
     analyze_uploaded_files,
@@ -286,10 +287,9 @@ resource "aws_security_group" "human_web" {
             )
 
         with (
-            patch("services.analysis_service.load_topology", return_value=({}, None)),
             patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(updated_at=None),
+                return_value=TopologyStatus(path="test", payload={}, updated_at=None),
             ),
             patch(
                 "services.analysis_service.get_incident_index_snapshot",
@@ -344,10 +344,9 @@ resource "aws_security_group" "human_web" {
             return scoped_assessment
 
         with (
-            patch("services.analysis_service.load_topology", return_value=({}, None)),
             patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(updated_at=None),
+                return_value=TopologyStatus(path="test", payload={}, updated_at=None),
             ),
             patch(
                 "services.analysis_service.get_incident_index_snapshot",
@@ -442,10 +441,9 @@ resource "aws_security_group" "human_web" {
                 ),
             ),
             patch("services.analysis_service.extract_batch_evidence", return_value=[]),
-            patch("services.analysis_service.load_topology", return_value=({}, None)),
             patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(updated_at=None),
+                return_value=TopologyStatus(path="test", payload={}, updated_at=None),
             ),
             patch(
                 "services.analysis_service.get_incident_index_snapshot",
@@ -521,12 +519,9 @@ resource "aws_security_group" "human_web" {
         }
         with (
             patch(
-                "services.analysis_service.load_topology",
-                return_value=(topology, None),
-            ),
-            patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(
+                return_value=TopologyStatus(
+                    path="test",
                     updated_at=fresh_updated_at,
                     payload=topology,
                     warnings=[],
@@ -624,10 +619,10 @@ resource "aws_security_group" "human_web" {
             warnings=[],
         )
         with (
-            patch("services.analysis_service.load_topology", return_value=(None, None)),
             patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(
+                return_value=TopologyStatus(
+                    path="test",
                     updated_at=None,
                     payload=None,
                     warnings=[],
@@ -720,12 +715,9 @@ resource "aws_security_group" "human_web" {
 
         with (
             patch(
-                "services.analysis_service.load_topology",
-                return_value=(topology, None),
-            ),
-            patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(
+                return_value=TopologyStatus(
+                    path="test",
                     updated_at=fresh_updated_at,
                     payload=topology,
                     warnings=[],
@@ -811,12 +803,9 @@ resource "aws_security_group" "human_web" {
 
         with (
             patch(
-                "services.analysis_service.load_topology",
-                return_value=(topology, None),
-            ),
-            patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(
+                return_value=TopologyStatus(
+                    path="test",
                     updated_at=fresh_updated_at,
                     payload=topology,
                     warnings=[],
@@ -904,12 +893,9 @@ resource "aws_security_group" "human_web" {
 
         with (
             patch(
-                "services.analysis_service.load_topology",
-                return_value=(topology, None),
-            ),
-            patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(
+                return_value=TopologyStatus(
+                    path="test",
                     updated_at=fresh_updated_at,
                     payload=topology,
                     warnings=[],
@@ -1132,12 +1118,8 @@ resource "aws_security_group" "human_web" {
 
         with (
             patch(
-                "services.analysis_service.load_topology",
-                return_value=({}, None),
-            ),
-            patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(updated_at=None),
+                return_value=TopologyStatus(path="test", payload={}, updated_at=None),
             ),
             patch(
                 "services.analysis_service.get_incident_index_snapshot",
@@ -2553,12 +2535,10 @@ resource "aws_security_group" "human_web" {
                 return_value=[],
             ),
             patch(
-                "services.analysis_service.load_topology",
-                return_value=({}, None),
-            ),
-            patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(updated_at="2026-04-18T11:22:33Z"),
+                return_value=TopologyStatus(
+                    path="test", payload={}, updated_at="2026-04-18T11:22:33Z"
+                ),
             ),
             patch(
                 "services.analysis_service.get_incident_index_snapshot",
@@ -2656,10 +2636,11 @@ resource "aws_security_group" "human_web" {
         )
 
         with (
-            patch("services.analysis_service.load_topology", return_value=({}, None)),
             patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(updated_at="2026-04-18T00:00:00Z"),
+                return_value=TopologyStatus(
+                    path="test", payload={}, updated_at="2026-04-18T00:00:00Z"
+                ),
             ),
             patch(
                 "services.analysis_service.get_incident_index_snapshot",
@@ -2746,10 +2727,11 @@ resource "aws_security_group" "human_web" {
         )
 
         with (
-            patch("services.analysis_service.load_topology", return_value=({}, None)),
             patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(updated_at="2025-01-01T00:00:00Z"),
+                return_value=TopologyStatus(
+                    path="test", payload={}, updated_at="2025-01-01T00:00:00Z"
+                ),
             ),
             patch(
                 "services.analysis_service.get_incident_index_snapshot",
@@ -4408,10 +4390,11 @@ resource "aws_security_group" "human_web" {
             )
 
         with (
-            patch("services.analysis_service.load_topology", return_value=({}, None)),
             patch(
                 "services.analysis_service.get_topology_status",
-                return_value=SimpleNamespace(updated_at="2026-04-18T00:00:00Z"),
+                return_value=TopologyStatus(
+                    path="test", payload={}, updated_at="2026-04-18T00:00:00Z"
+                ),
             ),
             patch(
                 "services.analysis_service.get_incident_index_snapshot",

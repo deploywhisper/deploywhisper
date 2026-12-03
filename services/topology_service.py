@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from json import JSONDecodeError
 from pathlib import Path
 from time import monotonic
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, cast
 
 from pydantic import BaseModel, Field
 
@@ -37,6 +37,12 @@ from services.project_service import (
     resolve_workspace_reference,
 )
 from services.settings_service import get_topology_drift_check_interval_hours
+
+if TYPE_CHECKING:
+    from cloud.base import LiveContextSnapshot
+    from parsers.base import UnifiedChange
+    from services.cloud_context_service import CloudProjectConfiguration
+
 
 STALE_AFTER_DAYS = 30
 TOPOLOGY_DRIFT_ALERT_THRESHOLD_PERCENT = 10.0
@@ -240,6 +246,17 @@ class TopologyChangeSet(BaseModel):
 
 
 TopologySourceHandler = Callable[[str], TopologyChangeSet]
+
+
+class AwsSnapshotSourceHandler(Protocol):
+    """The AWS registry entry also accepts an observation in the import transaction."""
+
+    def __call__(
+        self,
+        observation: str | LiveContextSnapshot,
+        *,
+        configuration: CloudProjectConfiguration | None = None,
+    ) -> TopologyChangeSet: ...
 
 
 def _topology_path() -> Path:
@@ -880,6 +897,31 @@ def _load_latest_topology_payload(
                     "Topology validation failed — stored topology must be a JSON object.",
                 ),
             )
+        metadata = _import_metadata(payload)
+        aws_payload = str(metadata.get("source_type") or "").strip().lower() == "aws"
+        if aws_payload != (record.source_type == "aws"):
+            return (
+                None,
+                topology_path,
+                _invalid_stored_topology_status(
+                    topology_path,
+                    "Stored AWS topology source metadata is inconsistent.",
+                ),
+            )
+        if aws_payload and not _aws_import_available(
+            session, int(project["id"]), metadata.get("source_ref")
+        ):
+            return (
+                None,
+                topology_path,
+                TopologyStatus(
+                    path=str(topology_path),
+                    exists=True,
+                    warnings=[
+                        "The imported AWS topology is unavailable or expired in the active grounding scope."
+                    ],
+                ),
+            )
         try:
             payload = _screen_topology_payload(payload)
         except TopologyImportError:
@@ -922,6 +964,9 @@ def _read_legacy_topology_status() -> TopologyStatus | None:
     import_metadata = metadata.get("import")
     if not isinstance(import_metadata, dict):
         import_metadata = {}
+    if str(import_metadata.get("source_type") or "").strip().lower() == "aws":
+        # Only a stored project topology version can attest to an AWS import.
+        import_metadata = {"source_type": "legacy-file", "source_ref": str(legacy_path)}
     import_metadata.setdefault("source_type", "legacy-file")
     import_metadata.setdefault("source_ref", str(legacy_path))
     metadata["import"] = import_metadata
@@ -985,7 +1030,7 @@ def _find_cycle(service_graph: dict[str, list[str]]) -> list[str]:
 
 
 def _build_topology_status(
-    payload: dict[str, Any], *, path: Path, exists: bool
+    payload: dict[str, Any], *, path: Path, exists: bool, observed_aws: bool = False
 ) -> TopologyStatus:
     try:
         payload = _screen_topology_payload(payload)
@@ -1086,7 +1131,11 @@ def _build_topology_status(
         )
 
     cycle = _find_cycle(service_graph)
-    if cycle:
+    if cycle and observed_aws:
+        warnings.append(
+            "AWS snapshot contains a dependency cycle: " + " -> ".join(cycle) + "."
+        )
+    elif cycle:
         blocking_errors.append(
             "Topology validation failed — circular dependency detected: "
             + " -> ".join(cycle)
@@ -2321,7 +2370,121 @@ def _build_unimplemented_source_handler(source_type: str) -> TopologySourceHandl
     return handler
 
 
+def _active_aws_configuration(
+    session, project_id: int
+) -> CloudProjectConfiguration | None:
+    from services.cloud_context_service import CloudContextError, CloudContextService
+
+    try:
+        config = CloudContextService()._configuration(session, project_id)
+    except CloudContextError:
+        return None
+    return config if config.enabled and config.provider == "aws" else None
+
+
+def _aws_import_available(session, project_id: int, digest: str | None) -> bool:
+    from models.repositories.cloud_snapshots import (
+        CloudSnapshotIntegrityError,
+        snapshot_available_in_scope,
+    )
+
+    config = _active_aws_configuration(session, project_id)
+    if config is None:
+        return False
+    try:
+        return snapshot_available_in_scope(
+            session,
+            project_id=project_id,
+            digest=digest,
+            provider=config.provider,
+            scope_id=config.scope_id,
+        )
+    except CloudSnapshotIntegrityError:
+        return False
+
+
+def _retained_aws_observation(
+    session,
+    project_id: int,
+    digest: str | None,
+    config: CloudProjectConfiguration | None,
+) -> LiveContextSnapshot | None:
+    """Resolve the project-owned digest under the writer reservation."""
+    from models.repositories.cloud_snapshots import (
+        CloudSnapshotIntegrityError,
+        get_snapshot,
+    )
+
+    if config is None or not digest:
+        return None
+    try:
+        observation = get_snapshot(session, project_id=project_id, digest=digest)
+    except CloudSnapshotIntegrityError:
+        return None
+    if (
+        observation is None
+        or observation.provider != config.provider
+        or observation.scope_id != config.scope_id
+    ):
+        return None
+    return observation
+
+
+def _aws_snapshot_source(
+    observation: str | LiveContextSnapshot,
+    *,
+    configuration: CloudProjectConfiguration | None = None,
+) -> TopologyChangeSet:
+    """Convert an authorized observation. A source string alone grants no access."""
+    from cloud.aws.graph import build_graph_services
+    from cloud.base import LiveContextSnapshot, ReadStatus, validate_snapshot
+    from services.cloud_context_service import enrich_graph_services
+
+    if (
+        not isinstance(observation, LiveContextSnapshot)
+        or observation.provider != "aws"
+    ):
+        return TopologyChangeSet(
+            operation="noop",
+            warnings=[
+                "AWS topology requires a project-authorized retained AWS snapshot."
+            ],
+        )
+    snapshot = validate_snapshot(observation)
+    services = build_graph_services(snapshot)
+    enrich_graph_services(snapshot, services, configuration=configuration)
+    mapped = {node["id"] for node in services if node["resource_keys"]}
+    accepted, partial, skipped = [], [], []
+    for read in snapshot.resources:
+        address = read.identity.address
+        item = TopologyImportResource(
+            resource_ref=address,
+            service_id=address if address in mapped else None,
+            message=f"AWS observation status: {read.status.value}.",
+        )
+        if address not in mapped:
+            skipped.append(item)
+        elif read.status == ReadStatus.PARTIAL:
+            partial.append(item)
+        else:
+            accepted.append(item)
+    warnings = []
+    if skipped or partial:
+        warnings.append("AWS snapshot has incomplete or unmapped resources.")
+    if not mapped:
+        warnings.append("No grounded AWS resource mappings are available.")
+    return TopologyChangeSet(
+        operation="replace",
+        services=services,
+        accepted_resources=accepted,
+        skipped_resources=skipped,
+        partially_parsed_resources=partial,
+        warnings=warnings,
+    )
+
+
 TOPOLOGY_SOURCE_REGISTRY: dict[str, TopologySourceHandler] = {
+    "aws": _aws_snapshot_source,
     "custom": _parse_custom_source,
     "terraform": _parse_terraform_state_source,
     "cloudformation": _build_unimplemented_source_handler("cloudformation"),
@@ -2405,7 +2568,9 @@ def _persist_topology_payload(
 ) -> TopologyStatus:
     payload = _screen_topology_payload(payload)
     topology_path = _topology_scope_path(project, workspace)
-    candidate_status = _build_topology_status(payload, path=topology_path, exists=False)
+    candidate_status = _build_topology_status(
+        payload, path=topology_path, exists=False, observed_aws=source_type == "aws"
+    )
     if candidate_status.blocking_errors:
         raise TopologyImportError(
             "invalid_topology_definition",
@@ -2415,7 +2580,8 @@ def _persist_topology_payload(
 
     with authorized_session(SessionLocal) as session:
         if (
-            bool(project.get("is_default"))
+            source_type != "aws"
+            and bool(project.get("is_default"))
             and workspace is None
             and not project_requires_authorization(session, int(project["id"]))
         ):
@@ -2441,7 +2607,8 @@ def _persist_topology_payload(
             )
         )
         session.flush()
-    return _build_topology_status(payload, path=topology_path, exists=True)
+    candidate_status.exists = True
+    return candidate_status
 
 
 def _canonical_service(service: dict[str, Any]) -> dict[str, Any]:
@@ -2807,6 +2974,7 @@ def get_topology_status(
     project_key: str | None = None,
     workspace_id: int | None = None,
     workspace_key: str | None = None,
+    _analysis_changes: list[UnifiedChange] | None = None,
 ) -> TopologyStatus:
     """Return the active topology context with validation details for admin workflows."""
     with authorized_session(SessionLocal) as authorization_session:
@@ -2860,7 +3028,13 @@ def get_topology_status(
                 ]
                 + source_status_warnings,
             )
-        status = _build_topology_status(payload, path=topology_path, exists=True)
+        status = _build_topology_status(
+            payload,
+            path=topology_path,
+            exists=True,
+            observed_aws=status_override is None
+            and _import_metadata(payload).get("source_type") == "aws",
+        )
         status.warnings = _unique_messages(
             list(status.warnings)
             + _load_topology_source_status_warnings(
@@ -2886,6 +3060,25 @@ def get_topology_status(
         _require_unchanged_topology_source(
             authorization_session, project, workspace, revision, payload
         )
+        if (
+            _analysis_changes
+            and status_override is None
+            and _import_metadata(payload).get("source_type") == "aws"
+        ):
+            # The validated import and active configuration share this writer
+            # reservation. Only comparison tokens leave it on parsed changes.
+            from services.cloud_identity_service import read_scope_key
+
+            config = _active_aws_configuration(
+                authorization_session, int(project["id"])
+            )
+            if config and config.scope_id:
+                key = read_scope_key(
+                    authorization_session, int(project["id"]), config.scope_id
+                )
+                if key is not None:
+                    for change in _analysis_changes:
+                        change.bind_aws_scope_key(key)
         return status
 
 
@@ -2960,7 +3153,7 @@ def import_topology_source(
             resolved_source_ref,
             deadline=kubernetes_deadline,
         )
-    else:
+    elif normalized_source_type != "aws":
         change_set = _lookup_source_handler(normalized_source_type)(resolved_source_ref)
 
     with authorized_session(SessionLocal) as authorization_session:
@@ -2974,6 +3167,26 @@ def import_topology_source(
         _require_unchanged_topology_source(
             authorization_session, project, workspace, revision, previous_payload
         )
+        observation = None
+        if normalized_source_type == "aws":
+            # The snapshot covers the whole project, even for workspace imports.
+            guard_project(
+                authorization_session,
+                int(project["id"]),
+                capability="report.read",
+                mutation=False,
+            )
+            config = _active_aws_configuration(
+                authorization_session, int(project["id"])
+            )
+            observation = _retained_aws_observation(
+                authorization_session, int(project["id"]), resolved_source_ref, config
+            )
+            aws_handler = cast(AwsSnapshotSourceHandler, _lookup_source_handler("aws"))
+            change_set = aws_handler(
+                observation if observation is not None else resolved_source_ref,
+                configuration=config,
+            )
         warnings = list(change_set.warnings)
 
         if change_set.operation == "noop":
@@ -3017,12 +3230,16 @@ def import_topology_source(
                 else None
             ),
         )
+        if observation is not None:
+            payload["updated_at"] = observation.read_window_end.isoformat()
         status = _persist_topology_payload(
             payload,
             project=project,
             workspace=workspace,
             source_type=normalized_source_type,
         )
+        if observation is not None:
+            warnings = _unique_messages([*warnings, *status.warnings])
         _save_topology_source_status(
             project=project,
             workspace=workspace,
@@ -3203,6 +3420,11 @@ def validate_topology_definition(
         return validation_status
 
 
+def topology_analysis_inputs(status: TopologyStatus) -> tuple[dict | None, str | None]:
+    """Use the payload and warnings from the same authorized status read."""
+    return status.payload, _join_warnings(status.blocking_errors + status.warnings)
+
+
 def load_topology(
     *,
     project_id: int | None = None,
@@ -3217,5 +3439,4 @@ def load_topology(
         workspace_id=workspace_id,
         workspace_key=workspace_key,
     )
-    messages = status.blocking_errors + status.warnings
-    return status.payload, _join_warnings(messages)
+    return topology_analysis_inputs(status)

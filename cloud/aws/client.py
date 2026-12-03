@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, wait, FIRST_COMPLETED
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import math
 import re
@@ -257,6 +258,7 @@ def _failure(error):
 @dataclass(frozen=True)
 class SelectedCallResult(CallResult):
     facts: tuple = ()
+    observed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -336,7 +338,8 @@ class ExecutionProgress:
 class AwsReader:
     """Server-owned session only; no endpoint/credential inputs from requests."""
 
-    def __init__(self, session, *, config=None):
+    def __init__(self, session, *, config=None, clock=None):
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._session = session
         self._config = validate_config(
             config if config is not None else {"region": "us-east-1"}
@@ -470,6 +473,7 @@ class AwsReader:
                     if selections is not None:
                         from cloud.aws.projection import project_response
 
+                        observed_at = self._clock()
                         try:
                             projected = project_response(
                                 selections[i],
@@ -487,6 +491,7 @@ class AwsReader:
                             call.capability,
                             "recorded" if projected.complete else "incomplete",
                             facts=projected.facts,
+                            observed_at=observed_at,
                         )
                     return CallResult(
                         call.capability,

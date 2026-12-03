@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import html
 import json
 import math
@@ -11,7 +11,11 @@ from time import perf_counter
 from typing import Any
 from pydantic import BaseModel, Field
 
-from analysis.blast_radius import BlastRadiusResult, compute_blast_radius
+from analysis.blast_radius import (
+    BlastRadiusResult,
+    aws_topology_freshness,
+    compute_blast_radius,
+)
 from analysis.cloud_grounding import apply_grounding_degradation
 from analysis.divergence import DivergenceAssessment
 from cloud.collection import CollectionBudget, PlanGroundingOutcome
@@ -32,6 +36,7 @@ from evidence.mappers import build_findings
 from evidence.models import (
     ContextCompleteness,
     ContextSourceMetadata,
+    ContextSourceFreshness,
     EvidenceItem,
     Finding,
     OwnerSignal,
@@ -84,8 +89,9 @@ from services.ownership_service import (
 )
 from services.topology_service import (
     STALE_AFTER_DAYS,
+    TopologyStatus,
     get_topology_status,
-    load_topology,
+    topology_analysis_inputs,
 )
 
 
@@ -415,7 +421,9 @@ def _raw_files_for_parse_batch(
     return {name: raw_content for name, raw_content in files if name in parsed_names}
 
 
-def _topology_freshness_days(updated_at: str | None) -> int | None:
+def _topology_freshness_days(
+    updated_at: str | None, *, now: datetime | None = None
+) -> int | None:
     if not updated_at:
         return None
     try:
@@ -424,7 +432,7 @@ def _topology_freshness_days(updated_at: str | None) -> int | None:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    return max((datetime.now(UTC) - parsed).days, 0)
+    return max(((now or datetime.now(UTC)) - parsed).days, 0)
 
 
 def _freshness_score(topology_freshness_days: int | None) -> float:
@@ -527,6 +535,7 @@ def _topology_context_source(
     topology_warnings: list[str],
     topology_score: float,
     scope: str,
+    now: datetime | None = None,
 ) -> ContextSourceMetadata:
     topology_payload = getattr(topology_status, "payload", None)
     import_metadata = {}
@@ -540,7 +549,20 @@ def _topology_context_source(
         or getattr(topology_status, "path", None)
         or "topology:missing"
     ).strip()
-    if topology_freshness_days is None:
+    freshness_status: ContextSourceFreshness
+    observation_time = getattr(topology_status, "updated_at", None)
+    old_topology = (
+        topology_freshness_days is not None
+        and topology_freshness_days > STALE_AFTER_DAYS
+    )
+    if source_kind == "aws":
+        freshness_status = aws_topology_freshness(
+            observation_time, import_metadata, now=now or datetime.now(UTC)
+        )
+        old_topology = freshness_status == "stale"
+        if _warning_conflicts(topology_warnings) and freshness_status != "missing":
+            freshness_status = "conflicting"
+    elif topology_freshness_days is None:
         freshness_status = "missing"
     elif _warning_conflicts(topology_warnings):
         freshness_status = "conflicting"
@@ -550,15 +572,12 @@ def _topology_context_source(
         freshness_status = "stale"
     else:
         freshness_status = "current"
+    if source_kind == "aws" and freshness_status != "current":
+        topology_score = min(topology_score, 0.5)
     limitations = _unique_texts(
         [
             *(["missing_topology"] if topology_freshness_days is None else []),
-            *(
-                ["stale_topology"]
-                if topology_freshness_days
-                and topology_freshness_days > STALE_AFTER_DAYS
-                else []
-            ),
+            *(["stale_topology"] if old_topology else []),
             *_topology_warning_limitations(topology_warnings),
         ]
     )
@@ -568,9 +587,9 @@ def _topology_context_source(
         source_ref=source_ref,
         scope=scope,
         freshness_status=freshness_status,
-        last_observed_at=getattr(topology_status, "updated_at", None),
+        last_observed_at=observation_time,
         age_days=topology_freshness_days,
-        confidence=round(topology_score, 2),
+        confidence=topology_score,
         conflicts=_warning_conflicts(topology_warnings),
         limitations=limitations,
     )
@@ -632,8 +651,8 @@ def _ownership_context_sources(
     owner_signals: list[OwnerSignal],
     ownership_unmapped_subjects: list[str],
     scope: str,
-    topology_freshness_status: str = "not_applicable",
-    topology_confidence: float = 0.0,
+    topology_source: ContextSourceMetadata | None,
+    live_tag_conflicts: tuple[str, ...],
 ) -> list[ContextSourceMetadata]:
     sources: list[ContextSourceMetadata] = []
     grouped_signals: dict[tuple[str, str], list[OwnerSignal]] = {}
@@ -646,22 +665,34 @@ def _ownership_context_sources(
         owners = _unique_texts(
             owner for signal in signals for owner in list(signal.owners)
         )
-        source_is_topology = source_kind == "topology"
-        base_confidence = 1.0 if owners else 0.5
-        freshness_status = (
-            topology_freshness_status if source_is_topology else "current"
-        )
-        confidence = (
-            min(base_confidence, topology_confidence)
-            if source_is_topology
-            else base_confidence
-        )
+        from_aws = source_kind == "aws_live_tags"
+        uses_topology = from_aws or source_kind == "topology"
+        freshness_status: ContextSourceFreshness = "current"
+        confidence = 1.0 if owners else 0.5
         limitations = [] if owners else [f"ownership_source_has_no_owners:{source_ref}"]
-        if source_is_topology and freshness_status not in {
-            "current",
-            "not_applicable",
-        }:
-            limitations.append(f"topology_ownership_source_{freshness_status}")
+        observed_at = None
+        conflicts = []
+        if uses_topology:
+            freshness_status = (
+                topology_source.freshness_status
+                if topology_source
+                else "not_applicable"
+            )
+            confidence = min(
+                confidence, topology_source.confidence if topology_source else 0.0
+            )
+            if from_aws:
+                if topology_source and topology_source.source_ref == source_ref:
+                    observed_at = topology_source.last_observed_at
+                if not observed_at:
+                    freshness_status = "unknown"
+                conflicts = list(live_tag_conflicts)
+                if conflicts and freshness_status == "current":
+                    freshness_status = "conflicting"
+                if freshness_status != "current" or conflicts:
+                    confidence = min(confidence, 0.5)
+            if freshness_status not in {"current", "not_applicable"}:
+                limitations.append(f"topology_ownership_source_{freshness_status}")
         sources.append(
             ContextSourceMetadata(
                 source_id=_source_id(f"ownership:{source_kind}", source_ref),
@@ -671,7 +702,8 @@ def _ownership_context_sources(
                 freshness_status=freshness_status,
                 confidence=confidence,
                 limitations=limitations,
-                conflicts=[],
+                conflicts=conflicts,
+                last_observed_at=observed_at,
             )
         )
         if not subjects:
@@ -713,11 +745,7 @@ def _build_context_sources(
     *,
     parse_batch: ParseBatchResult,
     scope: str,
-    topology_status: Any | None,
-    topology_freshness_days: int | None,
-    topology_warnings: list[str],
-    topology_score: float | None,
-    include_topology_context: bool,
+    topology_context_source: ContextSourceMetadata | None,
     incident_index_snapshot: dict[str, Any],
     incident_index_size: int,
     include_incident_context: bool,
@@ -725,6 +753,7 @@ def _build_context_sources(
     evidence_success_rate: float,
     owner_signals: list[OwnerSignal],
     ownership_unmapped_subjects: list[str],
+    live_tag_conflicts: tuple[str, ...],
 ) -> list[ContextSourceMetadata]:
     sources: list[ContextSourceMetadata] = []
     for file_result in parse_batch.files:
@@ -748,17 +777,8 @@ def _build_context_sources(
                 limitations=_unique_texts(limitations),
             )
         )
-    if include_topology_context:
-        topology_context_source = _topology_context_source(
-            topology_status=topology_status,
-            topology_freshness_days=topology_freshness_days,
-            topology_warnings=topology_warnings,
-            topology_score=topology_score if topology_score is not None else 0.0,
-            scope=scope,
-        )
+    if topology_context_source is not None:
         sources.append(topology_context_source)
-    else:
-        topology_context_source = None
     if include_incident_context:
         sources.append(
             _incident_context_source(
@@ -812,16 +832,8 @@ def _build_context_sources(
             owner_signals=owner_signals,
             ownership_unmapped_subjects=ownership_unmapped_subjects,
             scope=scope,
-            topology_freshness_status=(
-                topology_context_source.freshness_status
-                if topology_context_source is not None
-                else "not_applicable"
-            ),
-            topology_confidence=(
-                topology_context_source.confidence
-                if topology_context_source is not None
-                else 0.0
-            ),
+            topology_source=topology_context_source,
+            live_tag_conflicts=live_tag_conflicts,
         )
     )
     return sources
@@ -890,6 +902,7 @@ def _context_todos(
     *,
     evidence_success_rate: float,
     topology_freshness_days: int | None,
+    topology_is_stale: bool,
     topology_warnings: list[str] | None = None,
     incident_index_size: int,
     parser_success_rate: float,
@@ -903,7 +916,7 @@ def _context_todos(
             todos.append(
                 "Import or refresh topology context for this project/workspace."
             )
-        elif topology_freshness_days > STALE_AFTER_DAYS:
+        elif topology_is_stale:
             todos.append("Refresh stale topology context for this project/workspace.")
         if _has_kubernetes_live_state_todo(topology_warnings):
             todos.append(
@@ -929,6 +942,7 @@ def _context_uncertainty(
     context_score: float,
     evidence_success_rate: float,
     topology_freshness_days: int | None,
+    topology_is_stale: bool,
     topology_warnings: list[str] | None = None,
     incident_index_size: int,
     parser_success_rate: float,
@@ -941,7 +955,7 @@ def _context_uncertainty(
     if include_topology_context:
         if topology_freshness_days is None:
             weak_signals.append("topology context is unavailable")
-        elif topology_freshness_days > STALE_AFTER_DAYS:
+        elif topology_is_stale:
             weak_signals.append("topology context is stale")
         if _has_kubernetes_live_state_todo(topology_warnings):
             weak_signals.append("Kubernetes live-state context has unresolved TODOs")
@@ -994,7 +1008,7 @@ def _has_kubernetes_live_state_degradation(warnings: list[str] | None) -> bool:
     )
 
 
-def _is_kubernetes_topology_payload(payload: object) -> bool:
+def _topology_has_source(payload: object, source_type: str) -> bool:
     if not isinstance(payload, dict):
         return False
     metadata = payload.get("metadata", {})
@@ -1003,7 +1017,7 @@ def _is_kubernetes_topology_payload(payload: object) -> bool:
     import_metadata = metadata.get("import", {})
     if not isinstance(import_metadata, dict):
         return False
-    return str(import_metadata.get("source_type") or "").strip() == "kubernetes"
+    return str(import_metadata.get("source_type") or "").strip() == source_type
 
 
 def _has_usable_topology_payload(payload: object) -> bool:
@@ -1081,27 +1095,37 @@ def _build_context_completeness(
     include_topology_context: bool = True,
     include_incident_context: bool = True,
     topology: dict | None = None,
+    topology_status: TopologyStatus | None = None,
     codeowners_sources: tuple[CodeownersSource, ...] = (),
+    raw_files: dict[str, bytes | None] | None = None,
+    sensitive_values: tuple[str, ...] = (),
+    now: datetime | None = None,
 ) -> ContextCompleteness:
     topology_last_imported_at = None
     topology_warnings: list[str] = []
     topology_payload_is_usable = False
     topology_payload_is_kubernetes = False
-    topology_status = None
     topology_score: float | None = None
-    if include_topology_context:
+    if include_topology_context and topology_status is None:
+        # Standalone context callers may supply a prior topology payload. AWS
+        # ownership must compare against the authorized observation used here.
+        requested_aws = _topology_has_source(topology, "aws")
         topology_status = get_topology_status(
             project_id=project_id,
             project_key=project_key,
             workspace_id=workspace_id,
             workspace_key=workspace_key,
+            _analysis_changes=_collect_changes(parse_batch) if requested_aws else None,
         )
+        if requested_aws:
+            topology = topology_status.payload
+    if topology_status is not None:
         topology_payload = getattr(topology_status, "payload", None)
         topology_last_imported_at = topology_status.updated_at
         topology_warnings = list(getattr(topology_status, "warnings", []) or [])
         topology_payload_is_usable = _has_usable_topology_payload(topology_payload)
-        topology_payload_is_kubernetes = _is_kubernetes_topology_payload(
-            topology_payload
+        topology_payload_is_kubernetes = _topology_has_source(
+            topology_payload, "kubernetes"
         )
         topology_drift = getattr(topology_status, "drift", None)
         topology_drift_warnings = list(getattr(topology_drift, "warnings", []) or [])
@@ -1113,7 +1137,10 @@ def _build_context_completeness(
             topology_warnings = _unique_texts(
                 topology_warnings + topology_drift_warnings
             )
-    topology_freshness_days = _topology_freshness_days(topology_last_imported_at)
+    comparison_now = now or datetime.now(UTC)
+    topology_freshness_days = _topology_freshness_days(
+        topology_last_imported_at, now=comparison_now
+    )
     if not include_incident_context or (project_id is None and project_key is None):
         incident_index_size = 0
         incident_index_snapshot = {
@@ -1152,6 +1179,13 @@ def _build_context_completeness(
         (raw_parser_success_rate, 0.35),
         (evidence_success_rate, 0.20),
     ]
+    scope = _scope_label(
+        project_id=project_id,
+        project_key=project_key,
+        workspace_id=workspace_id,
+        workspace_key=workspace_key,
+    )
+    topology_context_source = None
     if include_topology_context:
         topology_score = _freshness_score(topology_freshness_days)
         if topology_payload_is_kubernetes and not topology_payload_is_usable:
@@ -1160,7 +1194,20 @@ def _build_context_completeness(
             topology_score = (
                 0.0 if not topology_payload_is_usable else min(topology_score, 0.5)
             )
-        weighted_scores.append((topology_score, 0.25))
+        topology_context_source = _topology_context_source(
+            topology_status=topology_status,
+            topology_freshness_days=topology_freshness_days,
+            topology_warnings=topology_warnings,
+            topology_score=topology_score,
+            scope=scope,
+            now=comparison_now,
+        )
+        # Use the same confidence for aggregation and display. Keep the
+        # unrounded value for the aggregate, as with the other weighted inputs.
+        weighted_scores.append((topology_context_source.confidence, 0.25))
+        topology_context_source.confidence = round(
+            topology_context_source.confidence, 2
+        )
     if include_incident_context:
         weighted_scores.append(
             (
@@ -1180,11 +1227,18 @@ def _build_context_completeness(
         parse_batch,
         topology=ownership_topology,
         codeowners_sources=codeowners_sources,
+        raw_files=raw_files,
+        sensitive_values=sensitive_values,
     )
     context_score = round(raw_context_score, 2)
+    topology_is_stale = (
+        topology_context_source is not None
+        and "stale_topology" in topology_context_source.limitations
+    )
     context_todos = _context_todos(
         evidence_success_rate=evidence_success_rate,
         topology_freshness_days=topology_freshness_days,
+        topology_is_stale=topology_is_stale,
         topology_warnings=topology_warnings,
         incident_index_size=incident_index_size,
         incident_freshness_status=incident_freshness_status,
@@ -1193,20 +1247,10 @@ def _build_context_completeness(
         include_incident_context=include_incident_context,
     )
     context_todos = _unique_texts(context_todos + list(ownership_context.context_todos))
-    scope = _scope_label(
-        project_id=project_id,
-        project_key=project_key,
-        workspace_id=workspace_id,
-        workspace_key=workspace_key,
-    )
     context_sources = _build_context_sources(
         parse_batch=parse_batch,
         scope=scope,
-        topology_status=topology_status,
-        topology_freshness_days=topology_freshness_days,
-        topology_warnings=topology_warnings,
-        topology_score=topology_score,
-        include_topology_context=include_topology_context,
+        topology_context_source=topology_context_source,
         incident_index_snapshot=incident_index_snapshot,
         incident_index_size=incident_index_size,
         include_incident_context=include_incident_context,
@@ -1214,6 +1258,7 @@ def _build_context_completeness(
         evidence_success_rate=evidence_success_rate,
         owner_signals=list(ownership_context.owner_signals),
         ownership_unmapped_subjects=list(ownership_context.unmapped_subjects),
+        live_tag_conflicts=ownership_context.live_tag_conflicts,
     )
     return ContextCompleteness(
         topology_freshness_days=topology_freshness_days,
@@ -1235,6 +1280,7 @@ def _build_context_completeness(
             context_score=raw_context_score,
             evidence_success_rate=evidence_success_rate,
             topology_freshness_days=topology_freshness_days,
+            topology_is_stale=topology_is_stale,
             topology_warnings=topology_warnings,
             incident_index_size=incident_index_size,
             incident_freshness_status=incident_freshness_status,
@@ -1264,6 +1310,8 @@ def build_context_completeness(
     include_incident_context: bool = True,
     topology: dict | None = None,
     codeowners_sources: tuple[CodeownersSource, ...] = (),
+    raw_files: dict[str, bytes | None] | None = None,
+    sensitive_values: tuple[str, ...] = (),
 ) -> ContextCompleteness:
     """Build the shared context-completeness signal for analysis callers."""
 
@@ -1278,6 +1326,8 @@ def build_context_completeness(
         include_incident_context=include_incident_context,
         topology=topology,
         codeowners_sources=codeowners_sources,
+        raw_files=raw_files,
+        sensitive_values=sensitive_values,
     )
 
 
@@ -2527,13 +2577,16 @@ def build_analysis_artifacts(
         },
     )
     changes = _collect_changes(parse_batch)
+    topology_status = None
     if include_topology_context:
-        topology, topology_warning = load_topology(
+        topology_status = get_topology_status(
             project_id=project_id,
             project_key=project_key,
             workspace_id=workspace_id,
             workspace_key=workspace_key,
+            _analysis_changes=changes,
         )
+        topology, topology_warning = topology_analysis_inputs(topology_status)
     else:
         topology, topology_warning = None, None
     assessment = evaluate_parse_batch(
@@ -2546,6 +2599,7 @@ def build_analysis_artifacts(
         allow_llm_assistance=allow_llm_assistance,
         sensitive_values=sensitive_values,
     )
+    topology_evaluated_at = datetime.now(UTC)
     context_completeness = _build_context_completeness(
         parse_batch,
         evidence_items=evidence_items,
@@ -2556,7 +2610,11 @@ def build_analysis_artifacts(
         include_topology_context=include_topology_context,
         include_incident_context=include_incident_context,
         topology=topology,
+        topology_status=topology_status,
+        now=topology_evaluated_at,
         codeowners_sources=codeowners_sources,
+        raw_files=analysis_raw_files,
+        sensitive_values=sensitive_values,
     )
     evidence_items = _evidence_items_with_context_sources(
         evidence_items, list(context_completeness.context_sources)
@@ -2605,7 +2663,14 @@ def build_analysis_artifacts(
             item.name: item.provenance for item in submission_manifest.items
         },
     )
-    blast_radius = compute_blast_radius(changes, topology, topology_warning)
+    blast_radius = compute_blast_radius(
+        changes,
+        topology,
+        topology_warning,
+        now=topology_evaluated_at,
+        raw_files=analysis_raw_files,
+        sensitive_values=sensitive_values,
+    )
     rollback_plan = generate_rollback_plan(changes, partial_context=partial_context)
     incident_matches = _normalize_incident_matches(
         []
@@ -2802,13 +2867,29 @@ def analyze_uploaded_files(
             if _on_persisted is not None
             else nullcontext()
         )
-        with publication_context as admission:
+        with ExitStack() as stack:
+            admission = stack.enter_context(publication_context)
             publication_kwargs = {}
             if comparison is not None:
                 ensure_comparison_publishable(comparison, admission.snapshot)
                 findings, evidence = divergence_findings(comparison, admission)
                 artifacts.findings.extend(findings)
                 artifacts.evidence_items.extend(evidence)
+                publication_kwargs["_live_evidence_admission"] = admission
+            if artifacts.blast_radius.context_source.get("type") == "aws":
+                from services.topology_evidence import topology_publication
+
+                admission, finding, item = stack.enter_context(
+                    topology_publication(
+                        resolved_project.id,
+                        workspace_id,
+                        workspace_key,
+                        artifacts.blast_radius.context_source["ref"],
+                        admission if comparison is not None else None,
+                    )
+                )
+                artifacts.findings.append(finding)
+                artifacts.evidence_items.append(item)
                 publication_kwargs["_live_evidence_admission"] = admission
             persisted_report = persist_analysis_report(
                 artifacts.parse_batch,

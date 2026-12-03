@@ -125,6 +125,36 @@ def _raw_scalar(value: object) -> bool:
     return False
 
 
+def mask_account_text(value: str, account_identifiers: Iterable[str]) -> str:
+    clean = _ACCOUNT.sub("[MASKED_ACCOUNT]", value)
+    for account in account_identifiers:
+        if account:
+            clean = clean.replace(account, "[MASKED_ACCOUNT]")
+    return clean
+
+
+def _masked_identity_field(name, old, masked, account):
+    """Display-only masking of newly selected authoritative AWS identity fields."""
+    if not isinstance(old, str) or not _ACCOUNT.fullmatch(account):
+        return False
+    if name == "instance.Reservations.0.OwnerId":
+        return old == account and masked == "[MASKED_ACCOUNT]"
+    if name in {
+        "event_mapping.EventSourceMappings.0.EventSourceMappingArn",
+        "db.DBInstances.0.DBInstanceArn",
+        "db_cluster.DBClusters.0.DBClusterArn",
+        "asg.AutoScalingGroups.0.AutoScalingGroupARN",
+    }:
+        parts = old.split(":", 5)
+        return (
+            len(parts) == 6
+            and parts[:2] == ["arn", "aws"]
+            and parts[4] == account
+            and masked == ":".join((*parts[:4], "[MASKED_ACCOUNT]", parts[5]))
+        )
+    return False
+
+
 def redact_snapshot(
     snapshot: LiveContextSnapshot,
     *,
@@ -229,10 +259,7 @@ def redact_snapshot(
             redact_text(value, sensitive_values=known), numeric_secrets
         )
         if mask_accounts:
-            clean = _ACCOUNT.sub("[MASKED_ACCOUNT]", clean)
-            for account in accounts:
-                if account:
-                    clean = clean.replace(account, "[MASKED_ACCOUNT]")
+            clean = mask_account_text(clean, accounts)
         changed = changed or clean != value
         return clean
 
@@ -240,6 +267,7 @@ def redact_snapshot(
         screened[field] = text(screened[field])
     for original, row in zip(records, screened["resources"]):
         removed = False
+        incomplete_groups = set()
         facts = []
         for name, old_value in original["facts"].items():
             clean_name = text(name)
@@ -250,6 +278,7 @@ def redact_snapshot(
                 or clean_name != name
             ):
                 removed = True
+                incomplete_groups.add(name.partition(".")[0])
                 continue
             value = row["facts"][name]
             if type(value) in (int, float) and _numeric_value(value) in numeric_secrets:
@@ -270,9 +299,31 @@ def redact_snapshot(
                 )
             ):
                 value = "[MASKED_ACCOUNT]"
-            removed = removed or value != old_value
+            if value != old_value:
+                # Display masking of a verified identity field leaves the
+                # call complete. Other removed or sensitive facts still degrade it.
+                if not (
+                    source.provider == "aws"
+                    and mask_accounts
+                    and _masked_identity_field(name, old_value, value, source.scope)
+                ):
+                    removed = True
+                    incomplete_groups.add(name.partition(".")[0])
             facts.append({"name": clean_name, "value": value})
         row["facts"] = facts
+        if original.get("call_observations"):
+            retained_groups = {fact["name"].partition(".")[0] for fact in facts}
+            row["call_observations"] = [
+                {
+                    **stamp,
+                    "complete": stamp["complete"]
+                    and stamp["capability"] not in incomplete_groups,
+                }
+                for stamp, screened_stamp in zip(
+                    original["call_observations"], row["call_observations"]
+                )
+                if stamp == screened_stamp and stamp["capability"] in retained_groups
+            ]
         tags = []
         for name, old_value in original["identity"]["tags"].items():
             if _raw_name(name) or _private_name(name) or _raw_scalar(old_value):

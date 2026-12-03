@@ -7,9 +7,10 @@ from enum import Enum
 import hashlib
 import json
 import re
-from typing import Any, Literal, Mapping, Protocol, runtime_checkable
+from typing import Annotated, Any, Literal, Mapping, Protocol, runtime_checkable
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -84,6 +85,14 @@ class ReadStatus(str, Enum):
     NO_LIVE_COUNTERPART = "no_live_counterpart"
 
 
+class CallObservation(FrozenModel):
+    """Source time and completeness of a call that contributed selected facts."""
+
+    capability: StrictStr = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    observed_at: AwareDatetime
+    complete: StrictBool
+
+
 class ResourceRead(FrozenModel):
     identity: ResourceIdentity
     status: ReadStatus
@@ -92,6 +101,18 @@ class ResourceRead(FrozenModel):
         default=None, min_length=1, max_length=256
     )
     facts: tuple[SnapshotFact, ...] = ()
+    # Absent on historical v1 snapshots; private key material never enters the model.
+    masked_selector_proofs: tuple[
+        tuple[
+            Literal["id", "arn", "name", "unique_id"],
+            Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{64}$")],
+        ],
+        ...,
+    ] = Field(default=(), max_length=4, exclude_if=lambda value: not value)
+    # Omitting absent provenance preserves historical snapshot-v1 canonical bytes.
+    call_observations: tuple[CallObservation, ...] = Field(
+        default=(), max_length=100, exclude_if=lambda value: not value
+    )
 
     @field_validator("cause", "missing_permission")
     @classmethod
@@ -123,6 +144,30 @@ class ResourceRead(FrozenModel):
             ReadStatus.PARTIAL,
         }:
             raise ValueError("Missing permissions require an incomplete read")
+        if self.masked_selector_proofs:
+            if self.status not in {ReadStatus.READ, ReadStatus.PARTIAL} or len(
+                dict(self.masked_selector_proofs)
+            ) != len(self.masked_selector_proofs):
+                raise ValueError(
+                    "Selector proofs require an observed resource and unique fields"
+                )
+            object.__setattr__(
+                self,
+                "masked_selector_proofs",
+                tuple(sorted(self.masked_selector_proofs)),
+            )
+        if self.call_observations:
+            capabilities = {fact.name.partition(".")[0] for fact in self.facts}
+            stamps = {item.capability for item in self.call_observations}
+            if len(stamps) != len(self.call_observations) or not stamps <= capabilities:
+                raise ValueError(
+                    "Call provenance must identify unique retained fact groups"
+                )
+            object.__setattr__(
+                self,
+                "call_observations",
+                tuple(sorted(self.call_observations, key=lambda item: item.capability)),
+            )
         if len({fact.name for fact in self.facts}) != len(self.facts):
             raise ValueError("Snapshot facts need unique names")
         object.__setattr__(
@@ -186,6 +231,12 @@ class LiveContextSnapshot(FrozenModel):
             raise ValueError("A retained snapshot requires its content digest")
         if self.read_window_end < self.read_window_start:
             raise ValueError("Read window ends before it starts")
+        if any(
+            not self.read_window_start <= stamp.observed_at <= self.read_window_end
+            for resource in self.resources
+            for stamp in resource.call_observations
+        ):
+            raise ValueError("Call time must be inside the snapshot read window")
         if len({item.identity.address for item in self.resources}) != len(
             self.resources
         ):

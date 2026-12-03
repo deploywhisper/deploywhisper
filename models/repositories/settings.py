@@ -6,6 +6,9 @@ from sqlalchemy.orm import Session
 
 from models.tables import AppSetting
 
+# Reserved for server-only AWS identity verification material.
+PRIVATE_IDENTITY_KEY_PREFIX = "cloud-identity-key:"
+
 
 def upsert_setting(
     session: Session, *, key: str, value: str, commit: bool = True
@@ -26,7 +29,14 @@ def get_setting(session: Session, key: str) -> AppSetting | None:
 
 
 def list_settings(session: Session) -> list[AppSetting]:
-    return session.query(AppSetting).order_by(AppSetting.key.asc()).all()
+    return (
+        session.query(AppSetting)
+        .filter(
+            ~AppSetting.key.startswith(PRIVATE_IDENTITY_KEY_PREFIX, autoescape=True)
+        )
+        .order_by(AppSetting.key.asc())
+        .all()
+    )
 
 
 def delete_setting(session: Session, key: str, *, commit: bool = True) -> None:

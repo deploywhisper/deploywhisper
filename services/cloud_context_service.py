@@ -11,7 +11,7 @@ import json
 import re
 from threading import BoundedSemaphore, Event, Thread
 import time
-from typing import Callable, ContextManager, Iterator, Literal, Protocol
+from typing import Annotated, Callable, ContextManager, Iterator, Literal, Protocol
 from uuid import uuid4
 
 from pydantic import (
@@ -20,6 +20,8 @@ from pydantic import (
     StrictInt,
     StrictStr,
     ValidationError,
+    AfterValidator,
+    field_validator,
 )
 from sqlalchemy import event, or_, select
 from sqlalchemy.orm import Session
@@ -91,12 +93,50 @@ class _PlanCollectionStopped(CloudContextError):
         super().__init__("collection_interrupted")
 
 
+def _safe_environment_name(value: str) -> str:
+    from analysis.divergence import _PlanScreen
+
+    if not _PlanScreen((), mask_accounts=True).text(value, maximum=64):
+        raise ValueError("invalid_environment_label")
+    return value
+
+
+EnvironmentName = Annotated[
+    StrictStr,
+    Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"),
+    AfterValidator(_safe_environment_name),
+]
+
+
+class NetworkEnvironment(FrozenModel):
+    region: StrictStr = Field(pattern=r"^(?:us|eu|ap|sa|ca|me|af|il|mx)-[a-z]+-[1-9]$")
+    network_id: StrictStr = Field(
+        pattern=r"^(?:vpc|subnet)-(?:[0-9a-f]{8}|[0-9a-f]{17})$"
+    )
+    environment: EnvironmentName
+
+
+class AwsEnvironmentLabels(FrozenModel):
+    """Operator labels for one configured account scope and its exact network IDs."""
+
+    account_environment: EnvironmentName | None = None
+    networks: tuple[NetworkEnvironment, ...] = Field(default=(), max_length=256)
+
+    @field_validator("networks")
+    @classmethod
+    def _unique_networks(cls, networks):
+        if len({(n.region, n.network_id) for n in networks}) != len(networks):
+            raise ValueError("duplicate_environment_network")
+        return networks
+
+
 class CloudProjectConfiguration(FrozenModel):
     project_id: StrictInt = Field(ge=1)
     enabled: StrictBool = False
     provider: StrictStr | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{0,31}$")
     scope_id: StrictStr | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     mask_accounts: StrictBool = True
+    environment_labels: AwsEnvironmentLabels | None = None
 
 
 class GroundingOutcome(FrozenModel):
@@ -169,6 +209,7 @@ class _EvidenceAdmission:
         self._check = check
         self._active = True
         self._minted: dict[str, EvidenceItem] = {}
+        self._topology_binding = None
         self._nonce = uuid4().hex
         self._before_live_rows = self._live_rows()
         self._before_live_ids = set(self._before_live_rows)
@@ -178,6 +219,8 @@ class _EvidenceAdmission:
         if not self._active:
             raise CloudContextError("admission_closed")
         self._check()
+        if self._snapshot is None:
+            raise CloudContextError("project_snapshot_not_admitted")
         return self._snapshot
 
     def claim_ids_for_publication(self, evidence_items):
@@ -252,7 +295,7 @@ class _EvidenceAdmission:
         resource = next(
             (
                 r
-                for r in self._snapshot.resources
+                for r in self.snapshot.resources
                 if r.identity.address == resource_address
             ),
             None,
@@ -317,6 +360,88 @@ class _EvidenceAdmission:
             raise CloudContextError("invalid_evidence_claim") from None
         self._minted[evidence_id] = evidence.model_copy(deep=True)
         return evidence
+
+    def _active_topology_observation(self, digest, workspace_id):
+        """Verify the imported source and active scope under the report's writer lock."""
+        from models.repositories.cloud_snapshots import get_snapshot
+        from models.tables import TopologyVersion
+        from services.project_service import guard_project
+
+        for capability in ("topology.read", "analysis.submit"):
+            guard_project(
+                self.session,
+                self._project_id,
+                workspace_id,
+                capability,
+                mutation=capability == "analysis.submit",
+            )
+        version = self.session.scalar(
+            select(TopologyVersion)
+            .where(
+                TopologyVersion.project_id == self._project_id,
+                TopologyVersion.workspace_id == workspace_id,
+            )
+            .order_by(TopologyVersion.id.desc())
+            .limit(1)
+        )
+        if version is None or version.source_type != "aws":
+            raise CloudContextError("topology_source_changed")
+        metadata = json.loads(version.payload_json)["metadata"]["import"]
+        if metadata.get("source_type") != "aws" or metadata.get("source_ref") != digest:
+            raise CloudContextError("topology_source_changed")
+        config = self._service._configuration(self.session, self._project_id)
+        if not config.enabled or config.provider != "aws":
+            raise CloudContextError("topology_scope_changed")
+        snapshot = get_snapshot(
+            self.session, project_id=self._project_id, digest=digest
+        )
+        if (
+            snapshot is None
+            or snapshot.provider != "aws"
+            or snapshot.scope_id != config.scope_id
+        ):
+            raise CloudContextError("topology_snapshot_unavailable")
+        return snapshot
+
+    def _topology_reference(self, digest, workspace_id, finding_id, session):
+        """Mint provenance exclusively for the digest imported into this destination."""
+        if (
+            not self._active
+            or session is not self.session
+            or self._topology_binding is not None
+        ):
+            raise CloudContextError("invalid_evidence_publication")
+        self._check()
+        from models.repositories.cloud_snapshots import source_ref_prefix
+
+        snapshot = self._active_topology_observation(digest, workspace_id)
+        item = EvidenceItem(
+            evidence_id=uuid4().hex,
+            analysis_id=0,
+            finding_id=finding_id,
+            project_id=self._project_id,
+            workspace_id=workspace_id,
+            source_type="live_state",
+            source_ref=source_ref_prefix(self._project_id, snapshot.digest),
+            artifact=snapshot.digest,
+            operation="read",
+            summary="Retained AWS observation used to construct the project topology.",
+            severity_hint="low",
+            deterministic=True,
+            confidence=1,
+            redaction_status=snapshot.redaction_status,
+            context_source=snapshot_context(snapshot, now=self._service._now()),
+        )
+        self._minted[item.evidence_id] = item.model_copy(deep=True)
+        self._topology_binding = (self._project_id, workspace_id, snapshot.digest)
+        return item
+
+    def matches_topology(self, project_id, workspace_id, digest):
+        return self._active and self._topology_binding == (
+            project_id,
+            workspace_id,
+            digest,
+        )
 
     def _verify_publication(self):
         self._check()
@@ -407,8 +532,31 @@ class _EvidenceAdmission:
             ):
                 raise CloudContextError("invalid_evidence_publication")
             report_ids.add(row.analysis_id)
-        # This is one snapshot admission, not a path to smuggle extra live
-        # evidence alongside a valid minted claim, even in an existing report.
+        if self._topology_binding is not None:
+            project_id, workspace_id, digest = self._topology_binding
+            self._active_topology_observation(digest, workspace_id)
+            if len(report_ids) != 1:
+                raise CloudContextError("invalid_topology_publication")
+            report = self.session.get(
+                AnalysisReport, next(iter(report_ids)), populate_existing=True
+            )
+            radius = json.loads(report.blast_radius_json)
+            source = radius.get("context_source", {})
+            if (
+                report.project_id,
+                report.workspace_id,
+                source.get("ref"),
+            ) != self._topology_binding or source.get("type") != "aws":
+                raise CloudContextError("invalid_topology_publication")
+            prefix = f"live_state://{project_id}/{digest}#"
+            for node in radius.get("affected", ()):
+                expected_source = prefix + node["service_id"] + ":"
+                if any(
+                    not fact["source"].startswith(expected_source)
+                    for fact in node.get("liveness", ())
+                ):
+                    raise CloudContextError("invalid_topology_publication")
+        # Every live row in this publication must be one of its minted claims.
         if not self._live_ids(report_ids) <= minted_ids:
             raise CloudContextError("invalid_evidence_publication")
         for finding in self.session.scalars(
@@ -574,6 +722,7 @@ class CloudContextService:
         enabled: bool,
         provider: str | None = None,
         mask_accounts: bool = True,
+        environment_labels: AwsEnvironmentLabels | None = None,
     ):
         if type(enabled) is not bool or type(mask_accounts) is not bool:
             raise CloudContextError("invalid_configuration")
@@ -582,6 +731,15 @@ class CloudContextService:
             or re.fullmatch(r"[a-z][a-z0-9_]{0,31}", provider) is None
         ):
             raise CloudContextError("invalid_configuration")
+        if environment_labels is not None:
+            if not enabled or provider != "aws":
+                raise CloudContextError("invalid_configuration")
+            try:
+                environment_labels = AwsEnvironmentLabels.model_validate(
+                    environment_labels
+                )
+            except ValidationError:
+                raise CloudContextError("invalid_configuration") from None
         if enabled and provider is None:
             raise CloudContextError("invalid_configuration")
         with self._transaction(project_id, "configure") as (session, check):
@@ -592,6 +750,7 @@ class CloudContextService:
                 provider=provider if enabled else previous.provider,
                 scope_id=uuid4().hex if enabled else previous.scope_id,
                 mask_accounts=mask_accounts,
+                environment_labels=environment_labels,
             )
             check()
             if enabled:
@@ -605,6 +764,9 @@ class CloudContextService:
                 except CloudSnapshotSchemaError:
                     raise CloudContextError("snapshot_storage_unavailable") from None
                 check()
+            from services.cloud_identity_service import clear_scope_key
+
+            clear_scope_key(session, project_id)
             upsert_setting(
                 session,
                 key=f"cloud_context:{project_id}",
@@ -644,6 +806,7 @@ class CloudContextService:
                 expected = {i.address: i for i in identities}
                 if (
                     raw.provider != config.provider
+                    or any(read.masked_selector_proofs for read in raw.resources)
                     or raw.project_id != project_id
                     or raw.scope_id != config.scope_id
                     or {r.identity.address: r.identity for r in raw.resources}
@@ -933,6 +1096,14 @@ class CloudContextService:
                     account_identifiers=(target.account_id,),
                     address_map_out=retained_addresses,
                 )
+                if any(read.masked_selector_proofs for read in raw.resources):
+                    raise ValueError("provider_supplied_identity_proof")
+                if config.mask_accounts:
+                    from services.cloud_identity_service import bind_masked_selectors
+
+                    snapshot = bind_masked_selectors(
+                        session, raw, snapshot, retained_addresses
+                    )
             except _PlanCollectionStopped:
                 raise
             except Exception:
@@ -1033,3 +1204,215 @@ class CloudContextService:
                     check_finalization()
             finally:
                 admission._active = False
+
+
+# Only direct placement fields can identify the observed resource's network.
+# Reverse lookups can contain the placements of other resources.
+_NETWORK_PLACEMENT = re.compile(
+    r"(?:instance\.Reservations\.0\.Instances\.0|"
+    r"eni\.NetworkInterfaces\.0|subnet\.Subnets\.0)\.(?:VpcId|SubnetId)|"
+    r"(?:security_group\.SecurityGroups\.0|route_table\.RouteTables\.0|"
+    r"vpc\.Vpcs\.0|lb\.LoadBalancers\.0|target_group\.TargetGroups\.0)\.VpcId|"
+    r"ecs_service\.services\.0\.networkConfiguration\.awsvpcConfiguration\.subnets\.\d+|"
+    r"eks_cluster\.cluster\.resourcesVpcConfig\.subnetIds\.\d+"
+)
+
+
+def _graph_tag_signals(
+    read, facts, account_environment=None, network_environments=None
+):
+    from analysis.divergence import _live_tags
+    from services.content_security import REDACTED
+
+    observed = [
+        (key, value)
+        for key, (_, value) in _live_tags(facts, read.identity.resource_type).items()
+    ]
+    if read.identity.resource_type == "aws_ecs_cluster":
+        for path, key in facts.items():
+            if re.fullmatch(r"ecs_cluster\.clusters\.0\.tags\.\d+\.key", path):
+                observed.append((key, facts.get(path[:-3] + "value")))
+
+    def select(tags, names):
+        return sorted(
+            {
+                value.strip()
+                for key, value in tags
+                if isinstance(key, str)
+                and key.casefold() in names
+                and isinstance(value, str)
+                and value.strip()
+                and REDACTED not in value
+                and "[MASKED_ACCOUNT]" not in value
+                and len(value) <= 256
+                and all(c.isprintable() for c in value)
+            }
+        )
+
+    env = {"env", "environment"}
+    owner = {"owner", "team"}
+    from analysis.grounded_environment import classify_grounded_environment
+
+    live = select(observed, env)
+    if account_environment:
+        live.append(account_environment)
+    if network_environments:
+        for name, value in facts.items():
+            if isinstance(value, str) and _NETWORK_PLACEMENT.fullmatch(name):
+                label = network_environments.get((read.identity.region, value))
+                if label:
+                    live.append(label)
+    return {
+        "live_owners": select(observed, owner),
+        "environment": classify_grounded_environment((), live),
+    }
+
+
+def liveness_freshness(
+    observed_at: datetime, now: datetime, *, complete: bool | None
+) -> ContextSourceFreshness:
+    age = now - observed_at
+    if age < timedelta(0):
+        return "unknown"
+    if age > DEFAULT_SNAPSHOT_STALE_AFTER:
+        return "stale"
+    if complete is None:
+        return "unknown"
+    return "current" if complete else "incomplete"
+
+
+def _node_liveness(snapshot, read, facts, now):
+    source_ref = f"live_state://{snapshot.project_id}/{snapshot.digest}"
+    stamps = {stamp.capability: stamp for stamp in read.call_observations}
+
+    def fact(name, value, path):
+        capability = path.partition(".")[0]
+        stamp = stamps.get(capability)
+        # Snapshots retained before call provenance use the enclosing read window.
+        observed = stamp.observed_at if stamp else snapshot.read_window_end
+        complete = stamp.complete if stamp else read.status == ReadStatus.READ
+        return {
+            "name": name,
+            "value": value,
+            "source": f"{source_ref}#{read.identity.address}:{path}",
+            "observed_at": observed.isoformat(),
+            "observation_complete": complete,
+            "freshness_status": liveness_freshness(observed, now, complete=complete)
+            if value is not None
+            else "missing",
+        }
+
+    count_path = "instance.Reservations.0.Instances.0.State.Name"
+    instance_state = facts.get(count_path)
+    count = None
+    if instance_state in {
+        "running",
+        "pending",
+        "shutting-down",
+        "terminated",
+        "stopping",
+        "stopped",
+    }:
+        count = int(instance_state == "running")
+    for path in (
+        "ecs_service.services.0.runningCount",
+        "ecs_cluster.clusters.0.runningTasksCount",
+    ):
+        if type(facts.get(path)) is int and facts[path] >= 0:
+            count, count_path = facts[path], path
+            break
+    zones = []
+    activity = []
+    for path, value in facts.items():
+        if not isinstance(value, str):
+            continue
+        if re.fullmatch(
+            r"instance\.Reservations\.0\.Instances\.0\.Placement\.AvailabilityZone|"
+            r"lb\.LoadBalancers\.0\.AvailabilityZones\.\d+\.ZoneName|"
+            r"asg\.AutoScalingGroups\.0\.Instances\.\d+\.AvailabilityZone|"
+            r"db\.DBInstances\.0\.AvailabilityZone|subnet\.Subnets\.0\.AvailabilityZone|"
+            r"volume\.Volumes\.0\.AvailabilityZone",
+            path,
+        ) and re.fullmatch(r"[a-z0-9-]+", value):
+            zones.append((path, value))
+        elif path == "queue.Attributes.LastModifiedTimestamp" and re.fullmatch(
+            r"[0-9]{1,11}", value
+        ):
+            event = datetime.fromtimestamp(int(value), tz=timezone.utc)
+            stamp = stamps.get("queue")
+            if event <= (stamp.observed_at if stamp else snapshot.read_window_end):
+                activity.append((event, path))
+        elif re.fullmatch(
+            r"(?:db_snapshots\.DBSnapshots|db_cluster_snapshots\.DBClusterSnapshots)\.\d+\.SnapshotCreateTime|"
+            r"(?:snapshot|volume_snapshots)\.Snapshots\.\d+\.StartTime",
+            path,
+        ):
+            try:
+                observed_event = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            stamp = stamps.get(path.partition(".")[0])
+            observed = stamp.observed_at if stamp else snapshot.read_window_end
+            if observed_event.tzinfo is not None and observed_event <= observed:
+                activity.append((observed_event, path))
+    latest = max(activity) if activity else None
+    return [
+        fact(
+            "running_count", count, count_path if count is not None else "running_count"
+        ),
+        fact(
+            "availability_zone_spread",
+            sorted({value for _, value in zones}) if zones else None,
+            re.sub(r"\.\d+\.", ".[].", zones[0][0])
+            if zones
+            else "availability_zone_spread",
+        ),
+        fact(
+            "last_observed_activity",
+            latest[0].isoformat() if latest else None,
+            latest[1] if latest else "last_observed_activity",
+        ),
+    ]
+
+
+def enrich_graph_services(
+    snapshot: LiveContextSnapshot,
+    services: list[dict],
+    *,
+    now: datetime | None = None,
+    configuration: CloudProjectConfiguration | None = None,
+) -> None:
+    """Attach only signals from each observed node's own bounded snapshot read."""
+    if snapshot.provider != "aws":
+        raise ValueError("AWS node attribution requires an AWS snapshot")
+    comparison_time = _utc(now or datetime.now(timezone.utc))
+    labels = None
+    if configuration is not None:
+        if (
+            not configuration.enabled
+            or configuration.provider != snapshot.provider
+            or configuration.project_id != snapshot.project_id
+            or configuration.scope_id != snapshot.scope_id
+        ):
+            raise CloudContextError("snapshot_scope_changed")
+        labels = configuration.environment_labels
+    network_environments = (
+        {(n.region, n.network_id): n.environment for n in labels.networks}
+        if labels
+        else {}
+    )
+    by_address = {read.identity.address: read for read in snapshot.resources}
+    for service in services:
+        read = by_address.get(service["id"])
+        if read is None or read.status not in {ReadStatus.READ, ReadStatus.PARTIAL}:
+            continue
+        facts = {fact.name: fact.value for fact in read.facts}
+        service.update(
+            _graph_tag_signals(
+                read,
+                facts,
+                labels.account_environment if labels else None,
+                network_environments,
+            )
+        )
+        service["liveness"] = _node_liveness(snapshot, read, facts, comparison_time)
